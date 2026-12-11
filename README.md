@@ -338,6 +338,14 @@ residue `i` against ligand residue `j` with
 `model.pair_head_graph(torch.cat([emb_R[i], emb_L[j]]))`, or
 `pair_head_surface` for vertices.
 
+A checkpoint trained with ESM features (`alpha_complex_wire` surfaces, val
+AUROC 0.952) is in the
+[`pinder-esm` release](https://github.com/VictorGtn/AlphaSurf/releases/tag/pinder-esm):
+
+```bash
+wget https://github.com/VictorGtn/AlphaSurf/releases/download/pinder-esm/pinder_esm.ckpt
+```
+
 </details>
 
 ### MISATO binding-site prediction
