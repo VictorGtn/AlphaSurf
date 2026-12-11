@@ -23,6 +23,9 @@ from torch_geometric.data import Data
 
 logger = logging.getLogger(__name__)
 
+# Element budget for one block of the interface distance matrix (64 MB float32).
+_INTERFACE_BLOCK_ELEMS = 16_000_000
+
 
 def _generate_negative_pairs(
     pos_pairs: np.ndarray, n_res1: int, n_res2: int
@@ -90,7 +93,13 @@ def load_pinder_split(
         df = pd.read_csv(csv_path)
         if max_systems is not None:
             df = df.iloc[:max_systems]
-        return _df_to_systems(df)
+        systems = _df_to_systems(df)
+        # precompute.py suffixes only test surfaces, so a setting carried over
+        # from the CSV would send the disk loader after <id>_R_holo.pt.
+        if split != "test":
+            for system in systems:
+                system.pop("setting", None)
+        return systems
 
     # Try index.parquet
     parquet_path = data_dir / "index.parquet"
@@ -272,6 +281,7 @@ class PinderPairDataset(Dataset):
         # Legacy/Compatibility argument
         interface_distance: float = 8.0,
         surface_neg_to_pos_ratio: float = 10.0,
+        surface_legacy_pos_subsample: bool = False,
         interface_dir: Optional[str] = None,
         cluster_sampling: str = "single",
     ):
@@ -301,6 +311,7 @@ class PinderPairDataset(Dataset):
         self.interface_distance_surface = interface_distance_surface
 
         self.surface_neg_to_pos_ratio = surface_neg_to_pos_ratio
+        self.surface_legacy_pos_subsample = surface_legacy_pos_subsample
         self.interface_dir = interface_dir
 
         self._interface_cache = {}
@@ -496,7 +507,7 @@ class PinderPairDataset(Dataset):
         pos_1: torch.Tensor,
         pos_2: torch.Tensor,
         threshold: float,
-    ) -> Tuple[np.ndarray, np.ndarray]:
+    ) -> np.ndarray:
         """
         Compute interface residue pairs based on distance.
 
@@ -506,18 +517,20 @@ class PinderPairDataset(Dataset):
             threshold: Distance threshold in Angstroms
 
         Returns:
-            Tuple of (positive_pairs, negative_pairs) each shape (2, K)
+            Positive pairs, shape (2, K)
         """
-        dists = torch.cdist(pos_1, pos_2)
+        # The full (N, M) distance matrix is tens of GB for dMaSIF point clouds,
+        # so walk pos_1 in row blocks and keep only the pairs under threshold.
+        rows = max(1, _INTERFACE_BLOCK_ELEMS // max(len(pos_2), 1))
+        blocks = []
+        for start in range(0, len(pos_1), rows):
+            dists = torch.cdist(pos_1[start : start + rows], pos_2)
+            pos_i, pos_j = torch.where(dists < threshold)
+            blocks.append(torch.stack([pos_i + start, pos_j]))
 
-        interface_mask = dists < threshold
-        pos_i, pos_j = torch.where(interface_mask)
-        pos_pairs = torch.stack([pos_i, pos_j]).numpy()
-
-        neg_i, neg_j = torch.where(~interface_mask)
-        neg_pairs = torch.stack([neg_i, neg_j]).numpy()
-
-        return pos_pairs, neg_pairs
+        if not blocks:
+            return np.empty((2, 0), dtype=np.int64)
+        return torch.cat(blocks, dim=1).numpy()
 
     def _compute_interface_full_atom(
         self,
@@ -675,11 +688,15 @@ class PinderPairDataset(Dataset):
         if num_pos == 0:
             return None, None, None
 
-        num_pos_use = (
-            min(num_pos, max(1, int(num_pos / ratio)))
-            if max_p <= 0
-            else min(num_pos, max_p, int(num_pos / ratio))
-        )
+        if self.surface_legacy_pos_subsample:
+            # Rule used before 2026-11-20: the positive count itself was divided
+            # by the ratio, so only 1/ratio of the interface was supervised.
+            num_pos_use = min(num_pos, max(1, int(num_pos / ratio)))
+        else:
+            # Same rule as _sample_pairs, with the complement as the negative pool.
+            num_pos_use = min(num_pos, (n1 * n2 - num_pos) / ratio)
+        if max_p > 0:
+            num_pos_use = min(num_pos_use, max_p)
         num_pos_use = max(1, int(math.ceil(num_pos_use)))
         num_neg_use = max(1, int(math.ceil(num_pos_use * ratio)))
 
@@ -961,7 +978,7 @@ class PinderPairDataset(Dataset):
                 vert_aid_2 >= 0
             ).any(), f"{system['id']}: ligand has no vert-atom matches"
 
-            atom_pos_pairs, _ = self._compute_interface(
+            atom_pos_pairs = self._compute_interface(
                 atom_pos_1, atom_pos_2, threshold=self.interface_distance_surface
             )
             aid_1 = (
@@ -1026,9 +1043,9 @@ class PinderPairDataset(Dataset):
             surf_n1 = len(surf_v1)
             surf_n2 = len(surf_v2)
         elif self.SURFACE_LABEL_MODE == "dist":
-            surf_pos_1 = clean_1.surface.verts
-            surf_pos_2 = clean_2.surface.verts
-            surf_pos_pairs, _ = self._compute_interface(
+            surf_pos_1 = getattr(clean_1.surface, "label_points", clean_1.surface.verts)
+            surf_pos_2 = getattr(clean_2.surface, "label_points", clean_2.surface.verts)
+            surf_pos_pairs = self._compute_interface(
                 surf_pos_1, surf_pos_2, threshold=self.interface_distance_surface
             )
             surf_n1 = len(clean_1.surface.verts)
@@ -1172,10 +1189,10 @@ class PinderPairDataset(Dataset):
 
         if self.SURFACE_LABEL_MODE == "dist":
             # dist mode: always recompute on currently-loaded verts (clean or noised).
-            surf_pos_1 = protein_1.surface.verts
-            surf_pos_2 = protein_2.surface.verts
+            surf_pos_1 = getattr(protein_1.surface, "label_points", protein_1.surface.verts)
+            surf_pos_2 = getattr(protein_2.surface, "label_points", protein_2.surface.verts)
             if len(surf_pos_1) >= 20 and len(surf_pos_2) >= 20:
-                surf_pos_pairs, _ = self._compute_interface(
+                surf_pos_pairs = self._compute_interface(
                     surf_pos_1,
                     surf_pos_2,
                     threshold=self.interface_distance_surface,
@@ -1319,7 +1336,7 @@ class PinderPairDataset(Dataset):
                 vert_aid_1 = protein_1.surface.vert_atom_ids
                 vert_aid_2 = protein_2.surface.vert_atom_ids
 
-                atom_pos_pairs, _ = self._compute_interface(
+                atom_pos_pairs = self._compute_interface(
                     atom_pos_1,
                     atom_pos_2,
                     threshold=self.interface_distance_surface,

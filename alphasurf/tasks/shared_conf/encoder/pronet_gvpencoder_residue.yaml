@@ -1,0 +1,7 @@
+name: pronet_gvpencoder_residue
+
+blocks:
+  - ${input_encoder_gvp_residue}
+  - ${pronet|gvp_residue}
+  - ${pronet|gvp_residue}
+  - ${pronet|gvp_residue}

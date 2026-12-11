@@ -91,6 +91,11 @@ def main(cfg=None):
             monitor=cfg.train.to_monitor,
             patience=cfg.train.early_stoping_patience,
             mode="max",
+            # Resuming from a last.ckpt written at an epoch boundary replays
+            # that epoch with no batches, so validation never runs and the
+            # monitored metric is absent. Skip the check for such an epoch
+            # instead of killing the run.
+            strict=False,
         ),
         CommandLoggerCallback(command),
     ]
@@ -146,6 +151,10 @@ def main(cfg=None):
                 )
 
     trainer.fit(model, datamodule=datamodule, ckpt_path=ckpt_path)
+
+    # Timing runs measure the training steps only.
+    if os.environ.get("TIMING", "0") == "1":
+        return
 
     # Test: per-system AUROC for holo/apo/af2 on best and last checkpoints
     print(f"\n{'=' * 60}\nPOST-TRAINING EVALUATION\n{'=' * 60}")

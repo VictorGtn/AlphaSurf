@@ -30,6 +30,15 @@ print(f"[CGAL] Loading bindings from: {_cgal_bindings_dir}")
 import cgal_alpha_algo2 as cgal_alpha  # ty:ignore[unresolved-import] # noqa: E402
 
 print(f"[CGAL] Successfully loaded: {cgal_alpha.__file__}")
+
+# Optional: the same algorithm plus the SINGULAR-edge 1-stratum. Built on
+# request (`make cgal_alpha_algo2_wire`), so its absence only rules out
+# surface_method="alpha_complex_wire".
+try:
+    import cgal_alpha_algo2_wire as cgal_alpha_wire  # ty:ignore[unresolved-import] # noqa: E402
+except ImportError:
+    cgal_alpha_wire = None
+
 from alphasurf.protein.graphs import parse_pdb_path  # noqa: E402
 
 if __name__ == "__main__":
@@ -164,6 +173,7 @@ def pdb_to_surf(
     atom_radius=None,
     keep_atom_idx=False,
     probe_radius=None,
+    all_components=False,
 ):
     """
     Run MSMS on a PDB (or on explicit atom_pos/atom_radius) and return
@@ -171,6 +181,10 @@ def pdb_to_surf(
     set. That index addresses rows of atom_pos when it is supplied, and rows of
     pdb_to_xyzr output otherwise. MSMS uses a probe radius of 1.5 when
     probe_radius is None. Intermediate files are written next to out_name.
+
+    By default MSMS surfaces only its first component, which on a structure made
+    of separate pieces can be a small fragment. With all_components every piece
+    is surfaced and the pieces are returned together in one index space.
     """
     if out_name is None:
         out_name = os.path.join(
@@ -204,8 +218,7 @@ def pdb_to_surf(
             if atom_pos is not None and atom_radius is not None:
                 for pos, radius in zip(atom_pos, atom_radius):
                     f.write(
-                        f"{pos[0]:.6f} {pos[1]:.6f} {pos[2]:.6f} "
-                        f"{float(radius):.6f}\n"
+                        f"{pos[0]:.6f} {pos[1]:.6f} {pos[2]:.6f} {float(radius):.6f}\n"
                     )
             else:
                 pdb2xyzr_path = os.path.join(binary_path, "pdb_to_xyzr")
@@ -225,6 +238,8 @@ def pdb_to_surf(
         ]
         if probe_radius is not None:
             msms_args += ["-probe_radius", str(probe_radius)]
+        if all_components:
+            msms_args.append("-all_components")
         with open(log_name, "w") as f:
             result = subprocess.run(
                 msms_args, stdout=f, stderr=f, cwd=binary_path, timeout=300
@@ -234,8 +249,27 @@ def pdb_to_surf(
                 f"*** An error occurred while executing the command: {' '.join(msms_args)}, see log file for details. *** "
             )
             raise RuntimeError(f"MSMS failed with return code {result.returncode}")
-        parsed = parse_verts(
-            vert_file=vert_file, face_file=face_file, keep_atom_idx=keep_atom_idx
+        # MSMS writes component k > 0 to <out_name>_<k>.vert/.face.
+        component_files = [(vert_file, face_file)]
+        while all_components and os.path.exists(
+            f"{out_name}_{len(component_files)}.vert"
+        ):
+            k = len(component_files)
+            component_files.append((f"{out_name}_{k}.vert", f"{out_name}_{k}.face"))
+        pieces = [
+            parse_verts(vert_file=v, face_file=f, keep_atom_idx=keep_atom_idx)
+            for v, f in component_files
+        ]
+        offsets = [
+            sum(len(piece[0]) for piece in pieces[:k]) for k in range(len(pieces))
+        ]
+        parsed = (
+            np.vstack([piece[0] for piece in pieces]),
+            np.vstack([piece[1] + offset for piece, offset in zip(pieces, offsets)]),
+            *(
+                np.concatenate(column)
+                for column in zip(*(piece[2:] for piece in pieces))
+            ),
         )
         success = True
     except Exception as e:
@@ -245,8 +279,9 @@ def pdb_to_surf(
         if remove_files and success:
             silentremove(xyzr_name)
             silentremove(log_name)
-            silentremove(vert_file)
-            silentremove(face_file)
+            for v, f in component_files:
+                silentremove(v)
+                silentremove(f)
     return parsed
 
 
@@ -323,6 +358,224 @@ def pdb_to_alpha_complex(
         )
 
     return verts, faces
+
+
+def pdb_to_alpha_complex_wire(
+    pdb_path,
+    alpha_value=0.001,
+    atom_pos=None,
+    atom_radius=None,
+):
+    """Alpha-complex surface plus its SINGULAR edges, in one vertex index space.
+
+    Same construction as pdb_to_alpha_complex, but the edges of the complex that
+    carry no triangle are returned too. They hold the thin necks the 2-skeleton
+    cannot represent, so keeping them is what stops a dumbbell-shaped molecule
+    from splitting into two surfaces. Each wire also carries the width of its
+    neck, from wire_neck_widths.
+
+    Returns (verts, faces, wire_edges, wire_widths).
+    """
+    if cgal_alpha_wire is None:
+        raise RuntimeError(
+            "cgal_alpha_algo2_wire is not built; run "
+            "`make cgal_alpha_algo2_wire` in cgal_alpha_bindings/build"
+        )
+
+    pdb_path = os.path.abspath(pdb_path)
+    from alphasurf.utils.timing_stats import Timer
+
+    if atom_pos is None or atom_radius is None:
+        with Timer("pdb_to_array"):
+            parsed_data = parse_pdb_path(pdb_path, use_pqr=False)
+        atom_pos = parsed_data[5]
+        atom_radius = parsed_data[7]
+
+    if atom_pos is None or atom_radius is None:
+        raise RuntimeError(f"Could not parse atom positions or radii for {pdb_path}")
+    if np.isnan(atom_pos).any() or np.isinf(atom_pos).any():
+        raise RuntimeError(
+            f"pdb_to_alpha_complex_wire failed for : {pdb_path} data must be finite, check for nan or inf values in atom_pos"
+        )
+    if np.isnan(atom_radius).any() or np.isinf(atom_radius).any():
+        raise RuntimeError(
+            f"pdb_to_alpha_complex_wire failed for : {pdb_path} data must be finite, check for nan or inf values in atom_radius"
+        )
+    if len(atom_pos) == 0:
+        raise RuntimeError(
+            f"pdb_to_alpha_complex_wire failed for : {pdb_path} - No atoms found (empty array)"
+        )
+
+    probe_radius = 1.4
+    with Timer("sbl_alpha_complex"):
+        out = cgal_alpha_wire.compute_alpha_complex_algo2_wire_from_atoms(
+            atom_pos.astype(np.float32),
+            atom_radius.astype(np.float32),
+            float(alpha_value),
+            probe_radius,
+        )
+
+    wire_widths = wire_neck_widths(
+        out["verts"], out["wire_edges"], atom_pos, atom_radius, probe_radius
+    )
+    return out["verts"], out["faces"], out["wire_edges"], wire_widths
+
+
+def wire_neck_widths(verts, wire_edges, atom_pos, atom_radius, probe_radius=1.4):
+    """Circumference 2 pi rho of the neck each wire edge carries.
+
+    Alpha-complex vertices are atom centres. A SINGULAR edge joins two
+    probe-inflated balls that overlap, and since no triangle of the complex
+    contains it, no third ball reaches the circle where they meet: that circle,
+    of radius rho, is a whole neck of the solvent accessible surface.
+    """
+    from scipy.spatial import cKDTree
+
+    wire_edges = np.asarray(wire_edges, dtype=np.int64).reshape(-1, 2)
+    _, atom = cKDTree(atom_pos).query(np.asarray(verts)[wire_edges.ravel()])
+    a, b = atom.reshape(-1, 2).T
+    pos = np.asarray(atom_pos, dtype=np.float64)
+    radius = np.asarray(atom_radius, dtype=np.float64) + probe_radius
+    d = np.linalg.norm(pos[a] - pos[b], axis=1)
+    d_a = (d**2 + radius[a] ** 2 - radius[b] ** 2) / (2 * d)
+    return 2 * np.pi * np.sqrt(np.maximum(radius[a] ** 2 - d_a**2, 0.0))
+
+
+def wire_joins_components(n_verts, faces, wire_edges, follow_chains=True):
+    """Mask of the wires that link different triangle components.
+
+    A wire links two components when its two ends lie on triangles of different
+    components; a wire between two vertices that triangles already connect is a
+    shortcut. A vertex with no triangle is lone: a wire through lone vertices is
+    kept when it lies on a chain of wires joining two different components,
+    while dead-end chains and chains returning to their own component are masked
+    out. Without follow_chains every wire touching a lone vertex is masked out.
+    """
+    import scipy.sparse
+    from scipy.sparse.csgraph import connected_components
+
+    def components(n, edges):
+        adjacency = scipy.sparse.coo_matrix(
+            (np.ones(len(edges)), (edges[:, 0], edges[:, 1])), shape=(n, n)
+        )
+        return connected_components(adjacency, directed=False)[1]
+
+    faces = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+    wire_edges = np.asarray(wire_edges, dtype=np.int64).reshape(-1, 2)
+    tri_edges = np.vstack([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    labels = components(n_verts, tri_edges)
+    on_face = np.zeros(n_verts, dtype=bool)
+    on_face[faces.ravel()] = True
+    on_face_ends = on_face[wire_edges].all(axis=1)
+    linking = on_face_ends & (labels[wire_edges[:, 0]] != labels[wire_edges[:, 1]])
+    if not follow_chains or on_face_ends.all():
+        return linking
+
+    # Contract every triangle component to one node; lone vertices keep their own.
+    n_comp = labels.max() + 1
+    n_nodes = n_comp + n_verts
+    node = np.where(on_face, labels, n_comp + np.arange(n_verts))
+    ends = node[wire_edges]
+    lone = np.arange(n_nodes) >= n_comp
+    chain = ~on_face_ends & (ends[:, 0] != ends[:, 1])
+    # Strip dead ends: a lone vertex left with a single chain wire leads nowhere.
+    while True:
+        degree = np.bincount(ends[chain].ravel(), minlength=n_nodes)
+        dead = chain & (lone & (degree == 1))[ends].any(axis=1)
+        if not dead.any():
+            break
+        chain &= ~dead
+
+    # A cluster of lone vertices bridges when its chains reach two components.
+    cluster = components(n_nodes, ends[chain & lone[ends].all(axis=1)])
+    lone_end = np.where(lone[ends[:, 0]], ends[:, 0], ends[:, 1])
+    comp_end = np.where(lone[ends[:, 0]], ends[:, 1], ends[:, 0])
+    attach = chain & ~lone[ends].all(axis=1)
+    pairs = np.unique(
+        np.stack([cluster[lone_end[attach]], comp_end[attach]], axis=1), axis=0
+    )
+    bridging = np.bincount(pairs[:, 0], minlength=n_nodes) >= 2
+    return linking | (chain & bridging[cluster[lone_end]])
+
+
+def untuft_with_wire(verts, faces, wire_edges, wire_widths=None):
+    """Merge vertices sharing a position, as the untufted mesh_simplification does.
+
+    Faces and wires are renumbered onto the merged vertices, which keep the
+    order of their first copy. Degenerate faces and wires are removed, and of
+    the faces repeating the same three vertices or the wires repeating the same
+    pair, only the first is kept; wire_widths, when given, follows its wires.
+    """
+    verts = np.asarray(verts)
+    _, first, inverse = np.unique(verts, axis=0, return_index=True, return_inverse=True)
+    rank = np.empty(len(first), dtype=np.int64)
+    rank[np.argsort(first)] = np.arange(len(first))
+    old_to_new = rank[inverse.ravel()]
+
+    def dedupe(simplices):
+        simplices = old_to_new[np.asarray(simplices, dtype=np.int64)]
+        ordered = np.sort(simplices, axis=1)
+        valid = np.flatnonzero((np.diff(ordered, axis=1) != 0).all(axis=1))
+        _, first_copy = np.unique(ordered[valid], axis=0, return_index=True)
+        keep = valid[np.sort(first_copy)]
+        return simplices[keep], keep
+
+    faces_out, _ = dedupe(np.asarray(faces).reshape(-1, 3))
+    wires_out, keep_wire = dedupe(np.asarray(wire_edges).reshape(-1, 2))
+    if wire_widths is not None:
+        wire_widths = np.asarray(wire_widths)[keep_wire]
+    return verts[np.sort(first)], faces_out, wires_out, wire_widths
+
+
+def filter_components_with_wire(
+    verts, faces, wire_edges, wire_widths=None, min_fraction=0.01
+):
+    """Drop small components, counting wire edges as connections.
+
+    cluster_triangles_by_vertex_sharing groups triangles, so a neck made of wire
+    edges is invisible to it and the lobes it joins look like separate surfaces.
+    Here the union-find runs over vertices with triangle edges and wire edges
+    both, then components below min_fraction of the largest are removed and the
+    arrays are reindexed together; wire_widths, when given, follows its wires.
+    """
+    import scipy.sparse
+    from scipy.sparse.csgraph import connected_components
+
+    faces = np.asarray(faces)
+    wire_edges = np.asarray(wire_edges).reshape(-1, 2)
+    n_verts = len(verts)
+
+    tri_edges = np.vstack([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    all_edges = np.vstack([tri_edges, wire_edges]) if len(wire_edges) else tri_edges
+    adjacency = scipy.sparse.coo_matrix(
+        (np.ones(len(all_edges)), (all_edges[:, 0], all_edges[:, 1])),
+        shape=(n_verts, n_verts),
+    )
+    n_comp, labels = connected_components(adjacency, directed=False)
+
+    # Isolated vertices are their own components; size is counted over vertices
+    # a face or a wire actually uses.
+    used = np.zeros(n_verts, dtype=bool)
+    used[all_edges.ravel()] = True
+    sizes = np.bincount(labels[used], minlength=n_comp)
+    cutoff = max(1, int(min_fraction * sizes.max()))
+    keep_label = sizes >= cutoff
+
+    keep_vert = used & keep_label[labels]
+    old_to_new = np.full(n_verts, -1, dtype=np.int64)
+    old_to_new[keep_vert] = np.arange(keep_vert.sum())
+
+    faces_out = old_to_new[faces[keep_vert[faces].all(axis=1)]]
+    if len(wire_edges):
+        keep_wire = keep_vert[wire_edges].all(axis=1)
+        wire_out = old_to_new[wire_edges[keep_wire]]
+    else:
+        keep_wire = np.zeros(0, dtype=bool)
+        wire_out = np.zeros((0, 2), dtype=np.int64)
+    if wire_widths is not None:
+        wire_widths = np.asarray(wire_widths)[keep_wire]
+
+    return verts[keep_vert], faces_out, wire_out, wire_widths, int(keep_label.sum())
 
 
 def remove_abnormal_triangles(verts, faces):
@@ -477,9 +730,9 @@ def mesh_simplification(
             largest_cluster_size = np.max(vc_cluster_n)
             cutoff = int(0.01 * largest_cluster_size)
             if not allow_multiple_components:
-                assert (
-                    (vc_cluster_n >= cutoff).sum() == 1
-                ), f"Multi-cluster ({surface_method}): {vc_cluster_n} (cutoff={cutoff})"
+                assert (vc_cluster_n >= cutoff).sum() == 1, (
+                    f"Multi-cluster ({surface_method}): {vc_cluster_n} (cutoff={cutoff})"
+                )
 
             triangles_to_remove = vc_cluster_n[vc_clusters] < cutoff
             dropped_faces = np.sum(triangles_to_remove)
@@ -498,9 +751,9 @@ def mesh_simplification(
             largest_cluster_size = np.max(cluster_n_triangles)
             cutoff = int(0.01 * largest_cluster_size)
             if not allow_multiple_components:
-                assert (
-                    (cluster_n_triangles >= cutoff).sum() == 1
-                ), f"Multi-cluster ({surface_method}): {cluster_n_triangles} (cutoff={cutoff})"
+                assert (cluster_n_triangles >= cutoff).sum() == 1, (
+                    f"Multi-cluster ({surface_method}): {cluster_n_triangles} (cutoff={cutoff})"
+                )
 
             triangles_to_remove = cluster_n_triangles[triangle_clusters] < cutoff
             dropped_faces = np.sum(triangles_to_remove)
@@ -585,14 +838,18 @@ def mesh_simplification(
     faces_out = faces_out.astype(np.int32)
     # trimesh's own processing merges duplicate vertices, which tufting needs kept.
     mesh = trimesh.Trimesh(vertices=verts_out, faces=faces_out, process=not tufting)
+    if not tufting:
+        mesh.update_faces(mesh.unique_faces())
+        mesh.remove_unreferenced_vertices()
     verts_out = np.array(mesh.vertices).astype(np.float32)
     faces_out = np.array(mesh.faces).astype(np.int32)
 
     return verts_out, faces_out, drop_ratio, drop_ratio_vertex
 
 
-def pdb_to_edtsurf(pdb_path, grid_scale=0.5, surface_mode=2):
-    """Generate molecular surface using EDTSurf."""
+def pdb_to_edtsurf(pdb_path, grid_scale=0.5, surface_type=3):
+    """Generate the outer surface (no internal cavities) using EDTSurf: the molecular
+    surface by default, the solvent-accessible surface with surface_type=2."""
     EDTSURF_BIN = str(Path(__file__).resolve().parents[3] / "EDTSurf" / "EDTSurf")
     out_base = os.path.join(tempfile.gettempdir(), f"edtsurf_{os.getpid()}")
     ply_file = out_base + ".ply"
@@ -606,13 +863,13 @@ def pdb_to_edtsurf(pdb_path, grid_scale=0.5, surface_mode=2):
                 "-o",
                 out_base,
                 "-s",
-                "3",
+                str(surface_type),
                 "-p",
                 "1.4",
                 "-f",
                 str(grid_scale),
                 "-h",
-                str(surface_mode),
+                "2",
             ],
             capture_output=True,
             text=True,
@@ -843,7 +1100,11 @@ def add_normal_noise(verts, faces, sigma=0.3, normals=None, clip_sigma=3.0, seed
     if normals is None:
         from alphasurf.protein.create_operators import vertex_normals
 
-        normals = vertex_normals(verts, faces)
+        # Wire-only vertices belong to no triangle, so they get a zero normal
+        # and stay in place, as the operators treat them.
+        no_face = np.ones(len(verts), dtype=bool)
+        no_face[faces.ravel()] = False
+        normals = vertex_normals(verts, faces, wire_mask=no_face)
 
     noise = rng.standard_normal((len(verts), 1)) * sigma
 

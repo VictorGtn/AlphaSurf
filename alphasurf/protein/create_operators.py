@@ -152,13 +152,20 @@ def mesh_vertex_normals(verts, faces):
     return vertex_normals
 
 
-def vertex_normals(verts, faces, permissive=False, use_igl=False, name=""):
+def vertex_normals(verts, faces, permissive=False, use_igl=False, name="",
+                   wire_mask=None):
     if use_igl:
         import igl
 
         return igl.per_vertex_normals(verts, faces)
 
     normals = mesh_vertex_normals(verts, faces)
+
+    # A vertex carried only by a wire has no incident triangle, so it has no
+    # normal to compute. Zero it before the diagnosis below, which would
+    # otherwise see a NaN it cannot repair from face normals.
+    if wire_mask is not None:
+        normals[wire_mask] = 0.0
 
     # if any are NaN, diagnose and attempt fix
     bad_normals_mask = np.isnan(normals).any(axis=1, keepdims=True)
@@ -332,6 +339,8 @@ def compute_operators(
     k_eig=128,
     normals=None,
     use_fem_decomp=False,
+    wire_edges=None,
+    wire_widths=None,
 ):
     """
     Builds spectral operators for a mesh/point cloud. Constructs mass matrix, eigenvalues/vectors for Laplacian, and gradient matrix.
@@ -354,7 +363,14 @@ def compute_operators(
     Note: for a generalized eigenvalue problem, the mass matrix matters! The eigenvectors are only orthonormal with respect to the mass matrix,
     like v^H M v, so the mass (given as the diagonal vector massvec) needs to be used in projections, etc.
     """
-    massvec, L, evals, evecs = laplacian_eigenbasis(verts, faces, k_eig, use_fem_decomp)
+    massvec, L, evals, evecs = laplacian_eigenbasis(
+        verts,
+        faces,
+        k_eig,
+        use_fem_decomp,
+        wire_edges=wire_edges,
+        wire_widths=wire_widths,
+    )
 
     # Read off neighbors & rotations from the Laplacian
     L_coo = L.tocoo()
@@ -373,8 +389,67 @@ def compute_operators(
     return frames, massvec, L, evals, evecs, gradX, gradY
 
 
-def laplacian_eigenbasis(verts, faces, k_eig=128, use_fem_decomp=False):
+def wire_laplacian_block(verts, wire_edges, wire_widths=None, scale_mass=True):
+    """Stiffness and lumped mass of the 1-dimensional stratum.
+
+    A wire edge carries no triangle, so it has no cotangent weight. Its P1
+    finite-element stiffness on a segment of length l is (1/l)[[1,-1],[-1,1]],
+    the 1D analogue of the cotan weight, and its lumped mass is l/2 at each
+    endpoint. Assembling both into the mesh operators makes heat flow along
+    necks that the 2-skeleton alone leaves disconnected.
+
+    With wire_widths, each wire stands for a strip of surface as wide as the neck
+    it carries: its stiffness becomes width/l, dimensionless like a cotan weight,
+    and with scale_mass its mass width*l/2 at each endpoint, an area.
+
+    Returns (L_wire, mass_wire) with L_wire symmetric positive semi-definite.
+    """
+    edges = np.asarray(wire_edges, dtype=np.int64).reshape(-1, 2)
+    n_verts = verts.shape[0]
+    lengths = np.linalg.norm(verts[edges[:, 0]] - verts[edges[:, 1]], axis=1)
+    if wire_widths is None:
+        widths = np.ones(len(edges))
+    else:
+        widths = np.asarray(wire_widths, dtype=np.float64)
+
+    # A zero-length wire would give an infinite weight; duplicated atom centres
+    # are the only way to produce one and they carry no connectivity.
+    keep = lengths > 1e-10
+    edges, lengths, widths = edges[keep], lengths[keep], widths[keep]
+
+    mass_wire = np.zeros(n_verts)
+    if len(edges) == 0:
+        return scipy.sparse.csc_matrix((n_verts, n_verts)), mass_wire
+
+    w = widths / lengths
+    i, j = edges[:, 0], edges[:, 1]
+    rows = np.concatenate([i, j, i, j])
+    cols = np.concatenate([i, j, j, i])
+    vals = np.concatenate([w, w, -w, -w])
+    L_wire = scipy.sparse.coo_matrix(
+        (vals, (rows, cols)), shape=(n_verts, n_verts)
+    ).tocsc()
+
+    half_mass = (widths if scale_mass else 1.0) * lengths / 2
+    np.add.at(mass_wire, i, half_mass)
+    np.add.at(mass_wire, j, half_mass)
+    return L_wire, mass_wire
+
+
+def laplacian_eigenbasis(
+    verts,
+    faces,
+    k_eig=128,
+    use_fem_decomp=False,
+    wire_edges=None,
+    wire_widths=None,
+    scale_wire_mass=True,
+):
     """Cotan Laplacian, lumped mass and Laplacian eigenpairs of a mesh.
+
+    When wire_edges is given, the mixed-dimensional operator of the surface
+    plus its 1-dimensional stratum is used instead of the pure cotan one;
+    wire_widths and scale_wire_mass are passed to wire_laplacian_block.
 
     Returns (massvec, L, evals, evecs) as used by compute_operators.
     """
@@ -395,8 +470,17 @@ def laplacian_eigenbasis(verts, faces, k_eig=128, use_fem_decomp=False):
     # Make L csc just out of coherence with the rest; arrays are the same since L is symmetric
     L = L.tocsc()
 
+    mass_wire = None
+    if wire_edges is not None and len(wire_edges) > 0:
+        L_wire, mass_wire = wire_laplacian_block(
+            verts, wire_edges, wire_widths, scale_wire_mass
+        )
+        L = (L + L_wire).tocsc()
+
     if not use_fem_decomp:
         massvec = pp3d.vertex_areas(verts, faces)
+        if mass_wire is not None:
+            massvec = massvec + mass_wire
         massvec += eps * np.mean(massvec)
         if np.isnan(massvec).any():
             raise RuntimeError("NaN mass matrix")

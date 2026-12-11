@@ -16,6 +16,14 @@ combines their outputs into graph.x for the downstream residue head.
 
 Intermediate GVP state is carried on the graph/surface objects as
 .gvp_s, .gvp_v (node tuples) and .gvp_edge_* (edge tuples + topology).
+
+On an AlphaSurf batch (ResidueGraph + SurfaceObject mesh), S3FAlphaSurfTopology
+runs first and builds the topology the s3f_exact dataset precomputes, and
+S3FAlphaSurfFeatures optionally swaps the loader's surface features for S3F's.
+The mesh
+operators then let DiffusionNet run on the surface, either after every
+GVPConvLayer of S3FSurfaceGVP (`diffusion`) or as a third branch,
+S3FSurfaceDiffusion.
 """
 
 from __future__ import annotations
@@ -23,6 +31,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from diffusion_net import DiffusionNetBlock
 from alphasurf.network_utils.misc_arch.gvp_gnn import (
     GVP,
     GVPConvLayer,
@@ -37,6 +46,9 @@ RBF_D_MAX = 20.0
 HKS_DIM = 32
 CURV_DIM = 10
 SURF_FEAT_DIM = HKS_DIM + CURV_DIM
+# Above the number of Cα within RADIUS_CUTOFF of any residue, so the radius
+# graph keeps every pair, as the dataset's cKDTree does.
+MAX_RADIUS_NEIGHBORS = 128
 
 
 def _surface_residue_knn(
@@ -92,6 +104,106 @@ def _edge_features(pos, edge_index, flip_vector=False):
     if flip_vector:
         vec = -vec
     return (rbf, vec.unsqueeze(-2))
+
+
+class S3FAlphaSurfTopology(nn.Module):
+    """Build the s3f_exact dataset's topology on an AlphaSurf batch, per protein.
+
+    Writes the Cα radius graph into graph.edge_index, the surface kNN graph
+    over the mesh vertices into surface.edge_index, and the
+    `num_surf_res_neighbor` vertices nearest each N/CA/C atom into
+    surface.res2surf (n_res, 3 * num_surf_res_neighbor).
+    """
+
+    def __init__(
+        self,
+        radius=RADIUS_CUTOFF,
+        num_surf_graph_neighbor=16,
+        num_surf_res_neighbor=20,
+    ):
+        super().__init__()
+        self.radius = radius
+        self.k_surf = num_surf_graph_neighbor
+        self.k_pool = num_surf_res_neighbor
+
+    def forward(self, surface, graph):
+        from torch_geometric.data import Batch
+        from torch_geometric.nn import knn_graph, radius_graph
+
+        graph.edge_index = radius_graph(
+            graph.node_pos.float(),
+            r=self.radius,
+            batch=graph.batch,
+            max_num_neighbors=MAX_RADIUS_NEIGHBORS,
+        )
+        verts = surface.verts.float()
+        surface.edge_index = knn_graph(
+            verts, k=self.k_surf, batch=surface.batch, loop=False
+        )
+        backbone = Batch.from_data_list(graph.misc_features["pronet_features"])
+        atoms = torch.stack(
+            [backbone.coords_n, backbone.coords_ca, backbone.coords_c], dim=1
+        )
+        nn_idx, _ = _surface_residue_knn(
+            verts,
+            atoms.reshape(-1, 3).float(),
+            self.k_pool,
+            res_batch=surface.batch,
+            surf_batch=graph.batch.repeat_interleave(3),
+        )
+        surface.res2surf = nn_idx.view(len(graph.node_pos), -1)
+        return surface, graph
+
+
+class S3FAlphaSurfFeatures(nn.Module):
+    """Replace surface.x of an AlphaSurf batch with S3F's SURF_FEAT_DIM features.
+
+    Per protein, as `precompute_alpha_s3f.py --laplacian cotan` computes them:
+    S3F's HKS on the lowest cotan eigenpairs the mesh operators carry, as many
+    as S3F's eigenpair count, followed by S3F's multi-scale curvatures from the
+    vertex normals. S3F's curvature code ignores its batch argument, hence the
+    loop over proteins.
+    """
+
+    @torch.no_grad()
+    def forward(self, surface, graph):
+        from alphasurf.tasks.s3f_pretrain.precompute_s3f_exact import (
+            HKS_EIGS_RATIO,
+            HKS_LARGE_EIGS_RATIO,
+            HKS_LARGE_SURFACE,
+            HKS_MIN_EIGS,
+            HKS_SCALE,
+            HKS_T_MAX,
+            HKS_T_MIN,
+            compute_curvatures,
+        )
+
+        n_proteins = int(surface.batch.max()) + 1
+        evals = surface.evals.view(n_proteins, -1)
+        t = torch.logspace(
+            torch.log10(torch.tensor(HKS_T_MIN)),
+            torch.log10(torch.tensor(HKS_T_MAX)),
+            HKS_DIM,
+            device=evals.device,
+        )
+        feats = []
+        for i in range(n_proteins):
+            sel = surface.batch == i
+            n = int(sel.sum())
+            ratio = HKS_LARGE_EIGS_RATIO if n > HKS_LARGE_SURFACE else HKS_EIGS_RATIO
+            # laplacian_eigenbasis caps the eigenpair count at (n - 1) / 3.
+            k = min(max(HKS_MIN_EIGS, int(ratio * n) + 1), (n - 1) // 3)
+            if k > surface.evecs.shape[1]:
+                raise RuntimeError(
+                    f"S3F's HKS needs {k} eigenpairs, the operators carry "
+                    f"{surface.evecs.shape[1]}"
+                )
+            phase = torch.exp(-t[:, None] * evals[i, 1:k][None, :])
+            hks = surface.evecs[sel, 1:k] ** 2 @ phase.T * HKS_SCALE / phase.sum(1)
+            curv = compute_curvatures(surface.verts[sel], surface.vnormals[sel])
+            feats.append(torch.cat([hks, curv], dim=-1))
+        surface.x = torch.cat(feats).float()
+        return surface, graph
 
 
 class S3FStructureInit(nn.Module):
@@ -296,7 +408,12 @@ class S3FStructureGVP(nn.Module):
 
 
 class S3FSurfaceGVP(nn.Module):
-    """Run N GVPConvLayers on the surface point cloud (surface branch)."""
+    """Run N GVPConvLayers on the surface point cloud (surface branch).
+
+    With `diffusion`, the keyword arguments of a DiffusionNetBlock, each
+    GVPConvLayer is followed by a DiffusionNet block on its scalar channels,
+    over the mesh operators of an AlphaSurf SurfaceObject.
+    """
 
     def __init__(
         self,
@@ -305,8 +422,17 @@ class S3FSurfaceGVP(nn.Module):
         num_layers=5,
         drop_rate=0.1,
         vector_gate=True,
+        diffusion=None,
     ):
         super().__init__()
+        self.diffusion_layers = None
+        if diffusion is not None:
+            self.diffusion_layers = nn.ModuleList(
+                [
+                    DiffusionNetBlock(C_width=node_h_dim[0], **diffusion)
+                    for _ in range(num_layers)
+                ]
+            )
         self.layers = nn.ModuleList(
             [
                 GVPConvLayer(
@@ -332,9 +458,36 @@ class S3FSurfaceGVP(nn.Module):
     def forward(self, surface, graph):
         h = (surface.gvp_s, surface.gvp_v)
         edge_attr = (surface.gvp_edge_s, surface.gvp_edge_v)
-        for layer in self.layers:
+        for i, layer in enumerate(self.layers):
             h = layer(h, surface.gvp_edge_index, edge_attr)
+            if self.diffusion_layers is not None:
+                surface.x = h[0]
+                h = (self.diffusion_layers[i](surface).x, h[1])
         surface.gvp_out = self.W_out(h)
+        return surface, graph
+
+
+class S3FSurfaceDiffusion(nn.Module):
+    """DiffusionNet branch beside the surface GVP branch.
+
+    Runs N DiffusionNet blocks over the mesh operators on the scalar surface
+    features of S3FSurfaceInit and adds their projection to surface.gvp_out,
+    so that S3FFusion pools both surface branches. Runs after S3FSurfaceGVP.
+    `diffusion` holds the keyword arguments of each DiffusionNetBlock.
+    """
+
+    def __init__(self, diffusion, dim=256, num_layers=5):
+        super().__init__()
+        self.layers = nn.ModuleList(
+            [DiffusionNetBlock(C_width=dim, **diffusion) for _ in range(num_layers)]
+        )
+        self.W_out = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim), nn.ReLU())
+
+    def forward(self, surface, graph):
+        surface.x = surface.gvp_s
+        for layer in self.layers:
+            surface = layer(surface)
+        surface.gvp_out = surface.gvp_out + self.W_out(surface.x)
         return surface, graph
 
 

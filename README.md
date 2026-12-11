@@ -111,6 +111,8 @@ make cgal_alpha_algo2 -j8
 
 </details>
 
+`on_fly.surface_method=alpha_complex_wire` additionally needs `make cgal_alpha_algo2_wire` in the same build directory.
+
 #### Making the bindings available
 
 After building, the compiled `.so` file lands in `cgal_alpha_bindings/build/`. When you import `cgal_alpha_algo2` in Python, it needs to find that `.so` on `sys.path`. The code does this automatically by looking for `cgal_alpha_bindings/build/` relative to the source tree.
@@ -314,6 +316,27 @@ python test.py \
   ckpt_path=/path/to/model.ckpt \
   test_setting=all
 ```
+
+</details>
+
+<details>
+<summary><b>Embedding proteins with a trained checkpoint</b></summary>
+
+```bash
+python alphasurf/tasks/pinder_pair/embed.py \
+  --ckpt /path/to/model.ckpt \
+  --pdb-dir /path/to/pdbs \
+  --output-dir /path/to/out
+```
+
+Surfaces and graphs are built on the fly with the checkpoint's settings, and
+each protein gets `{name}_embed.pt` with `graph_embedding`,
+`surface_embedding`, `graph_node_pos` and `surface_verts`. For
+`cfg_graph.use_esm=true` checkpoints, missing ESM-2 650M embeddings are
+computed into `--esm-dir` (default `<output-dir>/esm`) first. Score receptor
+residue `i` against ligand residue `j` with
+`model.pair_head_graph(torch.cat([emb_R[i], emb_L[j]]))`, or
+`pair_head_surface` for vertices.
 
 </details>
 

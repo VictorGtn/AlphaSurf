@@ -1,0 +1,11 @@
+name: s3f_diffusion_branch_s3f_feats
+
+blocks:
+  - ${s3f_alpha_topology}
+  - ${s3f_alpha_features}
+  - ${s3f_structure_init}
+  - ${s3f_surface_init}
+  - ${s3f_structure_gvp}
+  - ${s3f_surface_gvp}
+  - ${s3f_surface_diffusion}
+  - ${s3f_fusion}

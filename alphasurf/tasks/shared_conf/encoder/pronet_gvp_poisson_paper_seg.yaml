@@ -1,0 +1,7 @@
+name: pronet_gvp_poisson_paper_seg
+
+blocks:
+  - ${input_encoder_gvp}
+  - ${poisson_paper_seg|pronet|gvp}
+  - ${poisson_paper_seg|pronet|gvp}
+  - ${poisson_paper_seg|pronet|gvp}

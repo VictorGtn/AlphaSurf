@@ -36,6 +36,46 @@ def chain_graph() -> SurfacePatchGraph:
     )
 
 
+def sliver_chain_graph(patch_area) -> SurfacePatchGraph:
+    graph = chain_graph()
+    return SurfacePatchGraph(
+        patch_area=np.asarray(patch_area),
+        patch_center=graph.patch_center,
+        patch_sphere_center=graph.patch_sphere_center,
+        patch_area_centroid=graph.patch_area_centroid,
+        patch_normal=graph.patch_normal,
+        patch_normal_valid=graph.patch_normal_valid,
+        patch_radius=graph.patch_radius,
+        patch_atom_index=graph.patch_atom_index,
+        edge_index=graph.edge_index,
+        shared_arc_length=graph.shared_arc_length,
+        integrated_conormal=graph.integrated_conormal,
+        arc_count=graph.arc_count,
+    )
+
+
+def test_sliver_is_kron_reduced_into_series_conductance():
+    graph = sliver_chain_graph([1.0, 1e-3, 3.0])
+    operators = build_patch_operators(graph, k_eig=2, min_area=0.5)
+
+    np.testing.assert_array_equal(operators.kept_patches, [0, 2])
+    np.testing.assert_array_equal(operators.edge_index, [[0], [1]])
+    np.testing.assert_allclose(operators.edge_conductance, [1.0])
+    np.testing.assert_allclose(operators.patch_distance, [3.0])
+    np.testing.assert_allclose(operators.stiffness.toarray(), [[1.0, -1.0], [-1.0, 1.0]])
+    np.testing.assert_allclose(operators.mass_vector, [1.0005, 3.0005])
+    np.testing.assert_allclose(operators.mass_vector.sum(), graph.patch_area.sum())
+    assert operators.grad_x.shape == (2, 2)
+
+
+def test_slivers_without_a_larger_neighbor_are_kept():
+    graph = sliver_chain_graph([1e-3, 1e-3, 1e-3])
+    operators = build_patch_operators(graph, k_eig=3, min_area=0.5)
+
+    np.testing.assert_array_equal(operators.kept_patches, [0, 1, 2])
+    np.testing.assert_allclose(operators.mass_vector, graph.patch_area)
+
+
 def test_mass_stiffness_and_conductance():
     graph = chain_graph()
     operators = build_patch_operators(graph, k_eig=3)
@@ -238,3 +278,20 @@ def test_patch_graph_cache_round_trip_and_geometry_validation(tmp_path):
             atom_positions=changed_positions,
             atom_radii=atom_radii,
         )
+
+
+def test_from_patch_graph_without_shape_feats():
+    from alphasurf.protein.surfaces import SurfaceObject
+
+    graph = chain_graph()
+    full = SurfaceObject.from_patch_graph(graph, k_eig=3, use_shape_feats=True)
+    hks_only = SurfaceObject.from_patch_graph(graph, k_eig=3, use_shape_feats=False)
+
+    full_geom = full.features.named_features["geom_feats"].numpy()
+    hks_geom = hks_only.features.named_features["geom_feats"].numpy()
+    assert full_geom.shape == (3, 23)
+    assert hks_geom.shape == (3, 19)
+    np.testing.assert_allclose(hks_geom, full_geom[:, 4:])
+
+    hks_only.drop_normal_feats()
+    assert hks_only.features.named_features["geom_feats"].shape == (3, 16)

@@ -1,0 +1,7 @@
+name: surf_gvp_radius_pronet
+
+blocks:
+  - ${input_encoder_gvp}
+  - ${surf_gvp_radius|pronet|gvp}
+  - ${surf_gvp_radius|pronet|gvp}
+  - ${surf_gvp_radius|pronet|gvp}

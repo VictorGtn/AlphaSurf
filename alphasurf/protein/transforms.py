@@ -17,6 +17,33 @@ import os
 from typing import Optional, Tuple
 
 import numpy as np
+import torch
+
+
+def random_rotations(n, device=None):
+    """Uniform random rotation matrices, from normalised Gaussian quaternions."""
+    q = torch.nn.functional.normalize(torch.randn(n, 4, device=device), dim=1)
+    w, x, y, z = q.unbind(1)
+    return torch.stack(
+        [
+            1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
+            2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
+            2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y),
+        ],
+        dim=1,
+    ).view(n, 3, 3)
+
+
+def rotate_normal_feats(surface):
+    """Rotate each protein's normal features by its own random rotation.
+
+    The normal is the last three columns of ``surface.x`` when ``geom_feats`` is
+    the only surface feature. Every other surface and graph input is rotation
+    invariant, so this presents each protein in a random orientation.
+    """
+    normals = surface.x[:, -3:]
+    rotations = random_rotations(int(surface.batch.max()) + 1, normals.device)
+    surface.x[:, -3:] = torch.einsum("nij,nj->ni", rotations[surface.batch], normals)
 
 
 class NoiseAugmentor:
@@ -170,9 +197,13 @@ class NoiseAugmentor:
           AND verts are additionally displaced along normals here.
         - 'alpha_joint_mesh': as 'joint_mesh', with the alpha-complex parameter
           also drawn per sample from U(alpha_min, alpha_max).
-        - All other modes: verts returned unchanged.
+        - All other modes, or sigma_mesh == 0: verts returned unchanged.
         """
         if self.mode not in ("independent", "joint_mesh", "alpha_joint_mesh"):
+            return verts
+        # Normals are undefined on wire-only vertices, so sigma_mesh == 0 must
+        # not reach add_normal_noise, which would fail on them.
+        if self.sigma_mesh == 0:
             return verts
         from alphasurf.protein.create_surface import add_normal_noise
 
@@ -244,8 +275,12 @@ class PatchExtractor:
             return None
 
     def extract_patch(
-        self, verts: np.ndarray, faces: np.ndarray, pocket_name: str
-    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        self,
+        verts: np.ndarray,
+        faces: np.ndarray,
+        pocket_name: str,
+        wire_edges: Optional[np.ndarray] = None,
+    ) -> Optional[Tuple[np.ndarray, ...]]:
         """
         Subset a mesh to just the patch region around the binding site.
 
@@ -253,10 +288,13 @@ class PatchExtractor:
             verts: (N, 3) array of surface vertices
             faces: (M, 3) array of face indices
             pocket_name: Name like "1ABC_A_patch_0_HEM"
+            wire_edges: optional (E, 2) singular-edge wires, counted as links
+                when picking the connected patch
 
         Returns:
-            Tuple of (patch_verts, patch_faces) with remapped indices,
-            or None if extraction fails
+            Tuple of (patch_verts, patch_faces) with remapped indices, followed
+            by the kept vertex mask when wire_edges is given, or None if
+            extraction fails
         """
         ref_verts = self.get_patch_vertices(pocket_name)
         if ref_verts is None:
@@ -275,12 +313,14 @@ class PatchExtractor:
             vertex_mask = distances <= current_radius
 
             if vertex_mask.sum() > 0:
-                vertex_mask_cc = self._get_largest_component(vertex_mask, verts, faces)
+                vertex_mask_cc = self._get_largest_component(
+                    vertex_mask, verts, faces, wire_edges
+                )
 
                 if vertex_mask_cc.sum() >= self.min_verts:
                     result = self._subset_mesh(verts, faces, vertex_mask_cc)
                     if result is not None:
-                        return result
+                        return result if wire_edges is None else (*result, vertex_mask_cc)
 
             if self.max_radius is not None and current_radius >= self.max_radius:
                 break
@@ -303,9 +343,19 @@ class PatchExtractor:
         return None
 
     def _get_largest_component(
-        self, vertex_mask: np.ndarray, verts: np.ndarray, faces: np.ndarray
+        self,
+        vertex_mask: np.ndarray,
+        verts: np.ndarray,
+        faces: np.ndarray,
+        wire_edges: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        """Extract largest connected component from masked mesh region."""
+        """Extract largest connected component from masked mesh region.
+
+        With wire_edges, wires count as links, so a lobe that only a wire joins to
+        the rest of the patch stays in it.
+        """
+        if wire_edges is not None:
+            return self._get_largest_wired_component(vertex_mask, faces, wire_edges)
         try:
             import open3d as o3d
         except ImportError:
@@ -357,6 +407,30 @@ class PatchExtractor:
         new_mask[list(vertices_in_largest_original)] = True
 
         return new_mask
+
+    def _get_largest_wired_component(
+        self, vertex_mask: np.ndarray, faces: np.ndarray, wire_edges: np.ndarray
+    ) -> np.ndarray:
+        """Masked component with the most triangles, linked by triangle edges and wires."""
+        import scipy.sparse
+        from scipy.sparse.csgraph import connected_components
+
+        faces = np.asarray(faces, dtype=np.int64)
+        faces = faces[vertex_mask[faces].all(axis=1)]
+        if len(faces) == 0:
+            return vertex_mask
+        wire_edges = np.asarray(wire_edges, dtype=np.int64).reshape(-1, 2)
+        wire_edges = wire_edges[vertex_mask[wire_edges].all(axis=1)]
+        edges = np.vstack(
+            [faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]], wire_edges]
+        )
+        n_verts = len(vertex_mask)
+        adjacency = scipy.sparse.coo_matrix(
+            (np.ones(len(edges)), (edges[:, 0], edges[:, 1])), shape=(n_verts, n_verts)
+        )
+        labels = connected_components(adjacency, directed=False)[1]
+        largest = np.bincount(labels[faces[:, 0]]).argmax()
+        return vertex_mask & (labels == largest)
 
     def _extract_patch_brute_force(
         self, verts: np.ndarray, faces: np.ndarray, ref_verts: np.ndarray

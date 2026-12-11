@@ -1,0 +1,7 @@
+name: pronet_gvpencoder_wide
+
+blocks:
+    - ${input_encoder_gvp}
+    - ${wide|pronet|gvp}
+    - ${wide|pronet|gvp}
+    - ${wide|pronet|gvp}

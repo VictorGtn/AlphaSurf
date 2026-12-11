@@ -17,6 +17,14 @@ import scipy.sparse.linalg
 
 Array = np.ndarray
 DistanceFunction = Callable[["SurfacePatchGraph"], Array]
+CELL_KEYS = (
+    "arc_patch",
+    "arc_corner",
+    "arc_length",
+    "arc_sweep",
+    "arc_is_cut",
+    "corner_point",
+)
 
 
 @dataclass(frozen=True)
@@ -25,7 +33,8 @@ class SurfacePatchGraph:
 
     ``edge_index`` contains each undirected adjacent pair once. Different
     geometric arcs between the same pair have already been summed in
-    ``shared_arc_length``.
+    ``shared_arc_length``. ``cells`` holds the binding's per-arc and per-corner
+    arrays (``CELL_KEYS``) when it exported them.
     """
 
     patch_area: Array
@@ -41,6 +50,7 @@ class SurfacePatchGraph:
     integrated_conormal: Array
     arc_count: Array | None = None
     node_features: Array | None = None
+    cells: Mapping[str, Array] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -119,6 +129,11 @@ class SurfacePatchGraph:
             shared_arc_length=values["shared_arc_length"],
             integrated_conormal=values["integrated_conormal"],
             arc_count=values.get("arc_count"),
+            cells=(
+                {key: np.asarray(values[key]) for key in CELL_KEYS}
+                if "arc_patch" in values
+                else None
+            ),
             **kwargs,
         )
 
@@ -151,6 +166,12 @@ class SurfacePatchGraph:
         if self.node_features is not None:
             if self.node_features.ndim != 2 or self.node_features.shape[0] != n:
                 raise ValueError("node_features must have shape [N, C]")
+        if self.cells is not None:
+            arc_patch = self.cells["arc_patch"]
+            if arc_patch.ndim != 2 or arc_patch.shape[0] != 2:
+                raise ValueError("arc_patch must have shape [2, A]")
+            if np.any(arc_patch < 0) or np.any(arc_patch >= n):
+                raise ValueError("arc_patch contains an invalid patch index")
 
         if not np.all(np.isfinite(self.patch_area)) or np.any(self.patch_area <= 0):
             raise ValueError("all patch areas must be finite and strictly positive")
@@ -311,6 +332,8 @@ class SurfacePatchOperators:
     edge_conductance: Array
     grad_x: scipy.sparse.csc_matrix
     grad_y: scipy.sparse.csc_matrix
+    kept_patches: Array
+    edge_index: Array
 
     def apply_laplacian(self, values: Array) -> Array:
         """Apply ``M^-1 L`` without constructing an inverse mass matrix."""
@@ -368,21 +391,26 @@ def build_patch_gradients(
     graph: SurfacePatchGraph,
 ) -> tuple[scipy.sparse.csc_matrix, scipy.sparse.csc_matrix]:
     """Fit tangent gradients from neighboring patch representative points."""
-    n = graph.num_patches
+    return _fit_tangent_gradients(
+        graph.patch_center, graph.patch_normal, graph.patch_normal_valid, graph.edge_index
+    )
+
+
+def _fit_tangent_gradients(
+    points: Array, normal: Array, normal_valid: Array, edge_index: Array
+) -> tuple[scipy.sparse.csc_matrix, scipy.sparse.csc_matrix]:
+    n = points.shape[0]
     eps_reg = 1e-2
     reference = np.tile([1.0, 0.0, 0.0], (n, 1))
-    reference[np.abs(graph.patch_normal[:, 0]) > 0.9] = [0.0, 1.0, 0.0]
-    tangent_x = reference - (
-        np.sum(reference * graph.patch_normal, axis=1)[:, None]
-        * graph.patch_normal
-    )
+    reference[np.abs(normal[:, 0]) > 0.9] = [0.0, 1.0, 0.0]
+    tangent_x = reference - np.sum(reference * normal, axis=1)[:, None] * normal
     tangent_x_norm = np.linalg.norm(tangent_x, axis=1)
-    valid = graph.patch_normal_valid & (tangent_x_norm > 0.0)
+    valid = normal_valid & (tangent_x_norm > 0.0)
     tangent_x[valid] /= tangent_x_norm[valid, None]
     tangent_x[~valid] = 0.0
-    tangent_y = np.cross(graph.patch_normal, tangent_x)
+    tangent_y = np.cross(normal, tangent_x)
 
-    edge_source, edge_target = graph.edge_index
+    edge_source, edge_target = edge_index
     source = np.concatenate((edge_source, edge_target))
     target = np.concatenate((edge_target, edge_source))
     order = np.argsort(source, kind="stable")
@@ -394,7 +422,6 @@ def build_patch_gradients(
     columns: list[int] = []
     values_x: list[float] = []
     values_y: list[float] = []
-    points = graph.patch_center
 
     for node in np.flatnonzero(valid):
         start, stop = offsets[node], offsets[node + 1]
@@ -478,8 +505,17 @@ def extract_patch_graph(
     probe_radius: float = 1.4,
     *,
     binding_dir: str | os.PathLike[str] | None = None,
+    exact: bool = False,
+    split_borders: bool = False,
 ) -> SurfacePatchGraph:
-    """Run the separately-built ``cgal_patch_graph`` extension."""
+    """Run the separately-built ``cgal_patch_graph`` extension.
+
+    ``exact=True`` builds the boundary with SBL's exact spherical kernel
+    instead of the direct double-precision construction. ``split_borders=True``
+    cuts every patch with two or more boundary cycles into pieces by planes
+    through its sphere center (see ``splitting`` in ``cgal_patch_graph.cpp``);
+    it needs the direct construction.
+    """
     candidate_directories: list[Path] = []
     if binding_dir is not None:
         candidate_directories.append(Path(binding_dir))
@@ -514,8 +550,56 @@ def extract_patch_graph(
         np.asarray(radii, dtype=np.float32),
         float(alpha),
         float(probe_radius),
+        exact=exact,
+        split_borders=split_borders,
     )
     return SurfacePatchGraph.from_mapping(geometry)
+
+
+def sliver_mask(graph: SurfacePatchGraph, min_area: float) -> Array:
+    """Patches below ``min_area`` that are connected to at least one larger patch."""
+    small = graph.patch_area < min_area
+    source, target = graph.edge_index
+    inner = small[source] & small[target]
+    n = graph.num_patches
+    adjacency = scipy.sparse.coo_matrix(
+        (np.ones(np.count_nonzero(inner)), (source[inner], target[inner])), shape=(n, n)
+    )
+    _, labels = scipy.sparse.csgraph.connected_components(adjacency, directed=False)
+    crossing = small[source] != small[target]
+    small_end = np.where(small[source], source, target)[crossing]
+    anchored = np.zeros(labels.max() + 1, dtype=bool)
+    anchored[labels[small_end]] = True
+    return small & anchored[labels]
+
+
+def kron_reduce(
+    stiffness: scipy.sparse.spmatrix, mass_vector: Array, eliminate: Array
+) -> tuple[scipy.sparse.csc_matrix, Array]:
+    """Eliminate nodes from ``L`` by Schur complement and lump their mass.
+
+    A node of vanishing mass equilibrates instantly with its neighbors, so its
+    value is the harmonic extension ``u_s = P u_k`` with ``P = -L_ss^-1 L_sk``.
+    The reduced stiffness is ``L_kk + L_ks P``, still a graph Laplacian, and the
+    rows of ``P`` (which sum to one) spread each eliminated mass over the kept
+    nodes, so the total area is conserved.
+    """
+    keep = ~eliminate
+    stiffness = scipy.sparse.csr_matrix(stiffness)
+    l_kk = stiffness[keep][:, keep]
+    l_ks = stiffness[keep][:, eliminate]
+    l_ss = stiffness[eliminate][:, eliminate]
+    prolongation = -scipy.sparse.csr_matrix(
+        scipy.sparse.linalg.spsolve(l_ss.tocsc(), l_ks.T.tocsc())
+    )
+    reduced = l_kk + l_ks @ prolongation
+    reduced = 0.5 * (reduced + reduced.T)
+    off_diagonal = (reduced - scipy.sparse.diags(reduced.diagonal())).tocsr()
+    off_diagonal.eliminate_zeros()
+    degree = -np.asarray(off_diagonal.sum(axis=1)).ravel()
+    reduced = (off_diagonal + scipy.sparse.diags(degree)).tocsc()
+    reduced_mass = mass_vector[keep] + prolongation.T @ mass_vector[eliminate]
+    return reduced, reduced_mass
 
 
 def build_patch_operators(
@@ -523,10 +607,14 @@ def build_patch_operators(
     *,
     distance_function: DistanceFunction = center_distance,
     k_eig: int = 128,
-    eigensolver_tolerance: float = 1e-8,
+    min_area: float = 0.0,
     numerical_tolerance: float = 1e-8,
 ) -> SurfacePatchOperators:
-    """Construct ``M``, ``L``, ``M^-1/2 L M^-1/2`` and low eigenpairs."""
+    """Construct ``M``, ``L``, ``M^-1/2 L M^-1/2`` and low eigenpairs.
+
+    Patches smaller than ``min_area`` are Kron-reduced out of the operators; the
+    returned ``kept_patches`` indexes the surviving patches of ``graph``.
+    """
     n = graph.num_patches
     if n == 0:
         raise ValueError("cannot construct operators for an empty patch graph")
@@ -545,7 +633,6 @@ def build_patch_operators(
     conductance = graph.shared_arc_length / distance
     if np.any(~np.isfinite(conductance)) or np.any(conductance <= 0):
         raise ValueError("all edge conductances must be finite and positive")
-    grad_x, grad_y = build_patch_gradients(graph)
 
     source, target = graph.edge_index
     degree = np.zeros(n, dtype=np.float64)
@@ -561,6 +648,29 @@ def build_patch_operators(
     stiffness.sum_duplicates()
 
     mass_vector = graph.patch_area.copy()
+    kept = np.arange(n)
+    edge_index = graph.edge_index
+    eliminate = sliver_mask(graph, min_area)
+    if np.any(eliminate):
+        stiffness, mass_vector = kron_reduce(stiffness, mass_vector, eliminate)
+        kept = np.flatnonzero(~eliminate)
+        n = kept.size
+        upper = scipy.sparse.triu(stiffness, k=1).tocoo()
+        edge_index = np.vstack((upper.row, upper.col)).astype(np.int64)
+        conductance = -upper.data
+        distance = np.linalg.norm(
+            graph.patch_center[kept[edge_index[0]]] - graph.patch_center[kept[edge_index[1]]],
+            axis=1,
+        )
+    grad_x, grad_y = _fit_tangent_gradients(
+        graph.patch_center[kept],
+        graph.patch_normal[kept],
+        graph.patch_normal_valid[kept],
+        edge_index,
+    )
+
+    eps = 1e-8
+    mass_vector += eps * np.mean(mass_vector)
     mass = scipy.sparse.diags(mass_vector, format="csc")
     inverse_sqrt_mass = 1.0 / np.sqrt(mass_vector)
     scaling = scipy.sparse.diags(inverse_sqrt_mass, format="csc")
@@ -581,26 +691,26 @@ def build_patch_operators(
             symmetric_stiffness.toarray()
         )
         eigenvalues = eigenvalues[:requested_eigenpairs]
-        symmetric_eigenvectors = symmetric_eigenvectors[:, :requested_eigenpairs]
+        generalized_eigenvectors = (
+            inverse_sqrt_mass[:, None] * symmetric_eigenvectors[:, :requested_eigenpairs]
+        )
     else:
-        eigenvalues, symmetric_eigenvectors = scipy.sparse.linalg.eigsh(
-            symmetric_stiffness,
+        eigenvalues, generalized_eigenvectors = scipy.sparse.linalg.eigsh(
+            (stiffness + scipy.sparse.identity(n) * eps).tocsc(),
             k=requested_eigenpairs,
-            sigma=-max(numerical_tolerance, 1e-12),
-            which="LM",
-            tol=eigensolver_tolerance,
+            M=scipy.sparse.diags(mass_vector),
+            sigma=eps,
         )
         order = np.argsort(eigenvalues)
         eigenvalues = eigenvalues[order]
-        symmetric_eigenvectors = symmetric_eigenvectors[:, order]
+        generalized_eigenvectors = generalized_eigenvectors[:, order]
 
     minimum_eigenvalue = float(np.min(eigenvalues))
     if minimum_eigenvalue < -numerical_tolerance:
         raise ValueError(
-            f"L_sym is not positive semidefinite: min eigenvalue={minimum_eigenvalue}"
+            f"L is not positive semidefinite: min eigenvalue={minimum_eigenvalue}"
         )
     eigenvalues = np.maximum(eigenvalues, 0.0)
-    generalized_eigenvectors = inverse_sqrt_mass[:, None] * symmetric_eigenvectors
 
     operators = SurfacePatchOperators(
         mass_vector=mass_vector,
@@ -613,6 +723,8 @@ def build_patch_operators(
         edge_conductance=conductance,
         grad_x=grad_x,
         grad_y=grad_y,
+        kept_patches=kept,
+        edge_index=edge_index,
     )
     validate_patch_operators(operators, tolerance=numerical_tolerance)
     return operators

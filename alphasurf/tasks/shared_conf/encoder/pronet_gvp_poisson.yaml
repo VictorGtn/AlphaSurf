@@ -1,0 +1,7 @@
+name: pronet_gvp_poisson
+
+blocks:
+  - ${input_encoder_gvp}
+  - ${poisson|pronet|gvp}
+  - ${poisson|pronet|gvp}
+  - ${poisson|pronet|gvp}

@@ -1,0 +1,9 @@
+name: s3f_diffusion_interleaved
+
+blocks:
+  - ${s3f_alpha_topology}
+  - ${s3f_structure_init}
+  - ${s3f_surface_init}
+  - ${s3f_structure_gvp}
+  - ${s3f_surface_gvp_diffusion}
+  - ${s3f_fusion}

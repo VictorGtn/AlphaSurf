@@ -69,16 +69,19 @@ def get_esm_embedding_batch_old(all_pdb_path, dump_dir):
 
 
 class PreProcessPDBDataset(Dataset):
-    def __init__(self, in_pdbs_dir, dump_dir, recompute=False):
+    def __init__(self, in_pdbs_dir, dump_dir, recompute=False, shard=0, num_shards=1):
         os.makedirs(dump_dir, exist_ok=True)
         self.dump_dir = dump_dir
         self.in_pdbs_dir = in_pdbs_dir
 
-        in_pdbs_names = [
+        # Sorted so concurrent shards agree on the ordering, and sliced before
+        # the resume filter: shards that start against a partly filled dump dir
+        # would otherwise each drop a different prefix and stop being disjoint.
+        in_pdbs_names = sorted(
             pdb.split("/")[-1][0:-4]
             for pdb in os.listdir(in_pdbs_dir)
             if pdb.endswith(".pdb")
-        ]
+        )[shard::num_shards]
         if not recompute:
             existing_out_files = set([name[:-7] for name in os.listdir(dump_dir)])
             self.in_pdbs = [
@@ -102,9 +105,21 @@ class PreProcessPDBDataset(Dataset):
 
 
 def get_esm_embedding_batch(
-    in_pdbs_dir, dump_dir, num_workers=4, batch_size=8, recompute=False
+    in_pdbs_dir,
+    dump_dir,
+    num_workers=4,
+    batch_size=8,
+    recompute=False,
+    shard=0,
+    num_shards=1,
 ):
-    dataset = PreProcessPDBDataset(in_pdbs_dir, dump_dir, recompute=recompute)
+    dataset = PreProcessPDBDataset(
+        in_pdbs_dir,
+        dump_dir,
+        recompute=recompute,
+        shard=shard,
+        num_shards=num_shards,
+    )
     dataloader = DataLoader(
         dataset, collate_fn=collate_fn, num_workers=num_workers, batch_size=batch_size
     )

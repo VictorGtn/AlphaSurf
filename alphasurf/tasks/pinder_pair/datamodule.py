@@ -111,6 +111,9 @@ class PinderPairDataModule(pl.LightningDataModule):
 
         self.neg_to_pos_ratio = getattr(cfg, "neg_to_pos_ratio", 1.0)
         self.surface_neg_to_pos_ratio = getattr(cfg, "surface_neg_to_pos_ratio", 10.0)
+        self.surface_legacy_pos_subsample = getattr(
+            cfg, "surface_legacy_pos_subsample", False
+        )
         self.max_pos_per_pair = getattr(cfg, "max_pos_per_pair", -1)
         self.interface_distance = getattr(cfg, "interface_distance", 8.0)
         self.interface_distance_graph = getattr(
@@ -280,6 +283,7 @@ class PinderPairDataModule(pl.LightningDataModule):
             interface_distance_graph=self.interface_distance_graph,
             interface_distance_surface=self.interface_distance_surface,
             surface_neg_to_pos_ratio=self.surface_neg_to_pos_ratio,
+            surface_legacy_pos_subsample=self.surface_legacy_pos_subsample,
             interface_dir=self.interface_dir,
             cluster_sampling=cluster_sampling,
         )
@@ -336,6 +340,7 @@ class PinderPairDataModule(pl.LightningDataModule):
                 max_atoms=max_atoms,
                 min_batch_size=min_batch_size,
                 shuffle=True,
+                seed=self.cfg.seed,
             )
 
             loader_args = {

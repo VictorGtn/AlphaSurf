@@ -8,7 +8,9 @@ from .helper import diagonal_ranges
 
 
 class dMaSIFConv_seg(torch.nn.Module):
-    def __init__(self, args, in_channels, out_channels, n_layers, radius=9.0):
+    def __init__(
+        self, args, in_channels, out_channels, n_layers, radius=9.0, knn=None
+    ):
         super(dMaSIFConv_seg, self).__init__()
 
         self.name = "dMaSIFConv_seg_keops"
@@ -47,8 +49,11 @@ class dMaSIFConv_seg(torch.nn.Module):
         # )
 
         self.layers = nn.ModuleList(
-            [dMaSIFConv(self.I, self.O, radius, self.O)]
-            + [dMaSIFConv(self.O, self.O, radius, self.O) for i in range(n_layers - 1)]
+            [dMaSIFConv(self.I, self.O, radius, self.O, knn=knn)]
+            + [
+                dMaSIFConv(self.O, self.O, radius, self.O, knn=knn)
+                for i in range(n_layers - 1)
+            ]
         )
 
         self.linear_layers = nn.ModuleList(

@@ -10,14 +10,30 @@ import os
 import time
 
 import numpy as np
+import pytorch_lightning as pl
 import torch
 from alphasurf.tasks.pinder_pair.loss import FocalLoss, PinderPairLoss
 from alphasurf.tasks.pinder_pair.model import PinderPairNet, _offset_and_concat
+from alphasurf.utils.batch_sampler import AtomBudgetBatchSampler, epoch_seed
 from alphasurf.utils.learning_utils import AtomPLModule
 from alphasurf.utils.metrics import compute_accuracy, compute_auroc
 from sklearn.metrics import balanced_accuracy_score, roc_auc_score
 
 logger = logging.getLogger(__name__)
+
+
+def _random_rotations(n, device):
+    """Uniform random rotation matrices, from normalised Gaussian quaternions."""
+    q = torch.nn.functional.normalize(torch.randn(n, 4, device=device), dim=1)
+    w, x, y, z = q.unbind(1)
+    return torch.stack(
+        [
+            1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
+            2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
+            2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y),
+        ],
+        dim=1,
+    ).view(n, 3, 3)
 
 
 class PinderPairModule(AtomPLModule):
@@ -44,11 +60,26 @@ class PinderPairModule(AtomPLModule):
 
         self.model = PinderPairNet(cfg_encoder=cfg.encoder, cfg_head=cfg.cfg_head)
 
+        self.random_normal_rotation = getattr(cfg, "random_normal_rotation", False)
+
         # Accumulators for epoch-level AUROC (avoid per-batch averaging)
         self._val_logits = []
         self._val_labels = []
         self._test_logits = []
         self._test_labels = []
+
+    def _rotate_normals(self, surface):
+        """Rotate each protein's normal features by its own random rotation.
+
+        Every other input is rotation invariant, so this rotates the protein
+        and makes the frames of the two chains independent.
+        """
+        # The normal is the last block of geom_feats, the only surface feature.
+        # A rotation preserves its length, so the few vertices whose normal is
+        # degenerate stay exactly as unrotated training leaves them.
+        normals = surface.x[:, -3:]
+        rotations = _random_rotations(int(surface.batch.max()) + 1, normals.device)
+        surface.x[:, -3:] = torch.einsum("nij,nj->ni", rotations[surface.batch], normals)
 
     def _get_site_labels(
         self, batch, num_nodes_1, num_nodes_2, idx_left, idx_right, pair_labels
@@ -219,6 +250,24 @@ class PinderPairModule(AtomPLModule):
     def _timing_enabled(self):
         return os.environ.get("TIMING", "0") == "1"
 
+    def on_train_epoch_start(self):
+        # A requeued job reruns seed_everything(cfg.seed); seeding each epoch
+        # keeps it from replaying epoch 0's negatives and normal rotations.
+        # It runs before Lightning creates the epoch's loader iterator.
+        pl.seed_everything(
+            epoch_seed(self.hparams.cfg.seed, self.current_epoch), workers=True
+        )
+        epoch_loop = self.trainer.fit_loop.epoch_loop
+        if epoch_loop.restarting:
+            # A requeue during validation would resume it past the batches
+            # Lightning counted, whose logits are lost; validate in full instead.
+            epoch_loop.val_loop.restarting = False
+        batch_sampler = self.trainer.train_dataloader.batch_sampler
+        if epoch_loop.restarting and isinstance(batch_sampler, AtomBudgetBatchSampler):
+            # Lightning restarts an interrupted epoch from its first batch while
+            # counting the completed batches as done; skip those instead.
+            batch_sampler.skip_batches = epoch_loop.batch_progress.current.completed
+
     def on_train_batch_start(self, batch, batch_idx):
         if self._timing_enabled():
             if not hasattr(self, "_timing_reset"):
@@ -277,6 +326,10 @@ class PinderPairModule(AtomPLModule):
                 gamma=self.criterion.focal.gamma,
             ).to(self.device)
 
+        if self.random_normal_rotation and batch is not None:
+            self._rotate_normals(batch.surface_1)
+            self._rotate_normals(batch.surface_2)
+
         loss, logits, labels, loss_dict = self.step(batch)
         if loss is None:
             return None
@@ -294,14 +347,13 @@ class PinderPairModule(AtomPLModule):
             if isinstance(v, torch.Tensor):
                 self.log(f"loss/{k}", v.item(), on_step=True, batch_size=len(logits))
 
-        acc = compute_accuracy(logits, labels, add_sigmoid=True)
-        auroc = compute_auroc(logits, labels)
+        metrics = {"acc/train": compute_accuracy(logits, labels, add_sigmoid=True)}
+        # The sklearn AUROC runs on the CPU between forward and backward, so
+        # timing runs leave it out of the measured step.
+        if not self._timing_enabled():
+            metrics["auroc/train"] = compute_auroc(logits, labels)
 
-        self.log_dict(
-            {"acc/train": acc, "auroc/train": auroc},
-            on_epoch=True,
-            batch_size=len(logits),
-        )
+        self.log_dict(metrics, on_epoch=True, batch_size=len(logits))
 
         return loss
 

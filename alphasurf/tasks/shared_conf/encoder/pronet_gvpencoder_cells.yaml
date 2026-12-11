@@ -1,0 +1,7 @@
+name: pronet_gvpencoder_cells
+
+blocks:
+    - ${input_encoder_gvp}
+    - ${cells_first|pronet|gvp}
+    - ${cells|pronet|gvp}
+    - ${cells|pronet|gvp}

@@ -9,8 +9,14 @@ import random
 import bisect
 from typing import Iterator, List, Optional
 
+import numpy as np
 import pandas as pd
 from torch.utils.data import Sampler
+
+
+def epoch_seed(seed: int, epoch: int) -> int:
+    """Seed for one epoch of a run, distinct across consecutive run seeds."""
+    return int(np.random.SeedSequence([seed, epoch]).generate_state(1)[0])
 
 
 class AtomBudgetBatchSampler(Sampler[List[int]]):
@@ -27,6 +33,7 @@ class AtomBudgetBatchSampler(Sampler[List[int]]):
         min_batch_size: Target minimum samples per batch (soft constraint in FFD)
         shuffle: Whether to shuffle the order of batches each epoch
         drop_last: Ignored in FFD implementation (all samples needed for optimal packing)
+        seed: Run seed; the batch order of an epoch depends only on (seed, epoch)
     """
 
     def __init__(
@@ -36,12 +43,17 @@ class AtomBudgetBatchSampler(Sampler[List[int]]):
         min_batch_size: int = 2,
         shuffle: bool = True,
         drop_last: bool = False,
+        seed: int = 0,
     ):
         self.sizes = sizes
         self.max_atoms = max_atoms
         self.min_batch_size = min_batch_size
         self.shuffle = shuffle
         self.drop_last = drop_last
+        self.seed = seed
+        self.epoch = 0
+        # Leading batches of this epoch already trained before a requeue.
+        self.skip_batches = 0
 
         # Pre-compute batches using FFD
         # FFD is deterministic for a given set of sizes, so we compute once.
@@ -204,16 +216,21 @@ class AtomBudgetBatchSampler(Sampler[List[int]]):
 
         return batches
 
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = epoch
+        self.skip_batches = 0
+
     def __iter__(self) -> Iterator[List[int]]:
         # FFD batches are deterministic in composition.
         # We introduce randomness by shuffling the order of batches.
         batches = list(self._batches)
 
         if self.shuffle:
-            random.shuffle(batches)
+            random.Random(epoch_seed(self.seed, self.epoch)).shuffle(batches)
 
-        for batch in batches:
-            yield batch
+        # The DataLoader may call this more than once per epoch, so the skip
+        # is cleared by set_epoch rather than consumed here.
+        return iter(batches[self.skip_batches:])
 
     def __len__(self) -> int:
         return len(self._batches)

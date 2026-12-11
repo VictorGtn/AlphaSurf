@@ -62,7 +62,6 @@ on_fly:
     use_pymesh: false
     use_whole_surfaces: true # Full proteins for pair task
     nanoshaper_grid_scale: 0.3
-    edtsurf_surface_mode: 2
     tufting: true
 
     # Noise augmentation
@@ -129,6 +128,7 @@ cfg_surface:
     data_name: surfaces
     feat_keys: "all"
     oh_keys: "all"
+    wire_necks: surface
 
 # Graph configuration
 cfg_graph:
@@ -139,6 +139,8 @@ cfg_graph:
     oh_keys: "all"
     esm_dir: ${data_dir}/esm
     use_esm: false
+    # Append ProNet's side-chain torsions (sin/cos of chi1-chi4, 8 columns) to the node features.
+    use_side_chain_embs: false
 
 # Model head
 cfg_head:

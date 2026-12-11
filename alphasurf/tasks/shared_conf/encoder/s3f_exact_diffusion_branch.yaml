@@ -1,0 +1,11 @@
+name: s3f_exact_diffusion_branch
+# The dataset attaches the DiffusionNet operators of the cached alpha mesh.
+operators: true
+
+blocks:
+  - ${s3f_structure_init}
+  - ${s3f_surface_init}
+  - ${s3f_structure_gvp}
+  - ${s3f_surface_gvp}
+  - ${s3f_surface_diffusion}
+  - ${s3f_fusion}

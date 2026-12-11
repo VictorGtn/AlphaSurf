@@ -18,3 +18,6 @@ gvp_n_layers: 3
 gvp_use_angles: True
 
 dmasif_config: ${alphasurf_dir:tasks/shared_conf/config.yml}
+# null runs the exact all-pairs KeOps conv; an integer truncates it to that
+# many nearest neighbours.
+dmasif_knn: null

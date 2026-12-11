@@ -38,6 +38,7 @@ def merge_surface_config(base_cfg, override_cfg=None):
             "use_whole_surfaces",
             "nanoshaper_grid_scale",
             "edtsurf_grid_scale",
+            "tufting",
         ]:
             if hasattr(override_cfg, key):
                 setattr(merged, key, getattr(override_cfg, key))

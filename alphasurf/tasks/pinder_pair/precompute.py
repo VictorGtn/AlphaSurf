@@ -151,9 +151,8 @@ def main(cfg):
         if gs is not None:
             method_str += f"_gs{gs}"
         if cfg.on_fly.surface_method == "edtsurf":
-            surface_mode = cfg.on_fly.get("edtsurf_surface_mode", 2)
-            if surface_mode != 1:
-                method_str += f"_h{surface_mode}"
+            # Outer-only EDTSurf meshes (-h 2), kept apart from older -h 1 caches.
+            method_str += "_h2"
 
     method_str += cfg.get("preprocessing", {}).get("output_suffix", "")
 

@@ -1,0 +1,7 @@
+name: dmasif_pronet_gvp
+
+blocks:
+  - ${input_encoder_gvp}
+  - ${dmasif|pronet|gvp}
+  - ${dmasif|pronet|gvp}
+  - ${dmasif|pronet|gvp}

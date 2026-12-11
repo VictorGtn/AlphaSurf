@@ -1,4 +1,5 @@
 import logging
+import os
 
 import pytorch_lightning as pl
 import torch
@@ -89,6 +90,10 @@ class AtomPLModule(pl.LightningModule):
         )
 
     def on_after_backward(self):
+        # Timing runs can leave out this check, which syncs the GPU once per
+        # parameter tensor.
+        if os.environ.get("SKIP_GRAD_CHECK", "0") == "1":
+            return
         valid_gradients = True
         for name, param in self.named_parameters():
             if param.grad is not None:
@@ -202,3 +207,15 @@ class AtomPLModule(pl.LightningModule):
 
         # return optimizer and scheduler
         return [optimizer], [scheduler]
+
+    def lr_scheduler_step(self, scheduler, optimizer_idx, metric):
+        # In an epoch resumed from a mid-epoch (requeue) checkpoint, Lightning 1.9
+        # steps epoch schedulers after the epoch's last batch as usual and again
+        # at the end of that epoch, so each requeue put the schedule one epoch
+        # ahead. Skip the second step.
+        if scheduler.last_epoch > self.current_epoch:
+            return
+        if metric is None:
+            scheduler.step()
+        else:
+            scheduler.step(metric)

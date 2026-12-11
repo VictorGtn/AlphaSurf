@@ -1,0 +1,9 @@
+name: dmasif_pronet_gvp_atomchem
+
+# dMaSIF embeds the sixteen nearest atoms of every point once, at the input, so
+# only the first block carries AtomNet; the rest read the hidden state as given.
+blocks:
+  - ${input_encoder_gvp}
+  - ${dmasif|pronet|gvp_atomchem}
+  - ${dmasif|pronet|gvp_nocurv}
+  - ${dmasif|pronet|gvp_nocurv}

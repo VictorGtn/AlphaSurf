@@ -617,8 +617,28 @@ class ContiguousBackward(torch.autograd.Function):
         return grad_output.contiguous()
 
 
+def knn_indices(points, k, block=4096):
+    """Indices of the k nearest neighbours of each point, searched in row blocks.
+
+    The dense (n, n) distance matrix reaches 19 GiB on the largest PINDER
+    surfaces while all that survives it is k indices per row, so the queries are
+    walked in blocks. The indices carry no gradient, hence the no_grad scope.
+    """
+    with torch.no_grad():
+        idx = torch.empty(
+            (points.shape[0], k), dtype=torch.long, device=points.device
+        )
+        for start in range(0, points.shape[0], block):
+            stop = min(start + block, points.shape[0])
+            dists = torch.cdist(points[start:stop], points)
+            idx[start:stop] = torch.topk(dists, k=k, dim=1, largest=False).indices
+    return idx
+
+
 class dMaSIFConv(nn.Module):
-    def __init__(self, in_channels=1, out_channels=1, radius=1.0, hidden_units=None):
+    def __init__(
+        self, in_channels=1, out_channels=1, radius=1.0, hidden_units=None, knn=None
+    ):
         """Creates the KeOps convolution layer.
 
         I = in_channels  is the dimension of the input features
@@ -669,6 +689,11 @@ class dMaSIFConv(nn.Module):
         self.Input = in_channels
         self.Output = out_channels
         self.Radius = radius
+        # None keeps the exact all-pairs KeOps reduction. An integer restricts
+        # the reduction to that many nearest neighbours, which truncates the
+        # quasi-geodesic window: at resolution 1.0 even k=128 drops about half
+        # of its mass, so the result is a different, cheaper operator.
+        self.knn = knn
         self.Hidden = self.Output if hidden_units is None else hidden_units
         self.Cuts = 8  # Number of hidden units for the 3D MLP Filter.
 
@@ -734,7 +759,7 @@ class dMaSIFConv(nn.Module):
             nn.init.normal_(self.conv[2].bias)
             self.conv[2].bias *= 0.5 * (self.conv[2].weight ** 2).sum(-1).sqrt()
 
-    def forward(self, points, nuv, features, ranges=None, k_neighbors=8):
+    def forward(self, points, nuv, features, ranges=None, k_neighbors=None):
         """Performs a quasi-geodesic interaction step.
 
         points, local basis, in features  ->  out features
@@ -759,7 +784,9 @@ class dMaSIFConv(nn.Module):
             (Tensor): (N,O) output feature vectors `f'_i`.
         """
 
-        use_keops = True
+        if k_neighbors is None:
+            k_neighbors = self.knn
+        use_keops = k_neighbors is None
         n_points = points.shape[0]
 
         if use_keops:
@@ -905,8 +932,7 @@ class dMaSIFConv(nn.Module):
                 f_batch = features[start_idx:end_idx]
 
                 k = min(k_neighbors, n_batch_size)
-                dists = torch.cdist(p_batch, p_batch)
-                _, neighbors = torch.topk(dists, k=k, dim=1, largest=False)
+                neighbors = knn_indices(p_batch, k)
 
                 src_local = (
                     torch.arange(n_batch_size, device=points.device)
@@ -959,8 +985,7 @@ class dMaSIFConv(nn.Module):
                     )
         else:
             k = min(k_neighbors, n_points)
-            dists = torch.cdist(points_scaled, points_scaled)
-            _, neighbors = torch.topk(dists, k=k, dim=1, largest=False)
+            neighbors = knn_indices(points_scaled, k)
 
             src_idx = (
                 torch.arange(n_points, device=points.device)

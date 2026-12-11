@@ -14,7 +14,28 @@ if __name__ == "__main__":
 
 import alphasurf.utils.torch_utils as diff_utils
 from alphasurf.protein.features import Features, FeaturesHolder
+from alphasurf.protein.patch_cells import patch_cell_complex
+from alphasurf.protein.patch_operators import build_patch_operators, induced_patch_subgraph
 from alphasurf.utils.python_utils import makedirs_path
+
+
+def triangulation_edges(faces, wire_edges=None):
+    """The mesh 1-ring as a symmetric edge_index, for `SurfaceGVPBlock`.
+
+    Named `edge_index` on the surface so PyG offsets it per protein at collate;
+    `faces` carries no such offset, so a batch cannot derive this itself. Wires
+    join vertices the 2-skeleton leaves unconnected, so they belong in the edge
+    set whenever the surface carries them.
+    """
+    faces = np.asarray(faces)
+    pairs = np.concatenate(
+        [faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]], axis=0
+    )
+    if wire_edges is not None and len(wire_edges) > 0:
+        pairs = np.concatenate([pairs, np.asarray(wire_edges)], axis=0)
+    both = np.concatenate([pairs, pairs[:, ::-1]], axis=0)
+    both = np.unique(both, axis=0)
+    return torch.from_numpy(both.T.astype(np.int64))
 
 
 def compute_HKS(evecs, evals, num_t, t_min=0.1, t_max=1000, scale=1000):
@@ -32,7 +53,9 @@ def compute_HKS(evecs, evals, num_t, t_min=0.1, t_max=1000, scale=1000):
     return hks
 
 
-def get_geom_feats(verts, faces, evecs, evals, vnormals, num_signatures=16):
+def get_geom_feats(
+    verts, faces, evecs, evals, vnormals, num_signatures=16, wire_mask=None
+):
     if len(faces) == 0 or len(verts) == 0:
         return None
 
@@ -43,12 +66,31 @@ def get_geom_feats(verts, faces, evecs, evals, vnormals, num_signatures=16):
     gauss_curvs = (k1 * k2).reshape(-1, 1)
     mean_curvs = (0.5 * (k1 + k2)).reshape(-1, 1)
 
-    si = (k1 + k2) / (k1 - k2)
+    # A vertex with no incident triangle leaves k1 == k2 == 0, making the shape
+    # index 0/0. An umbilic point with k1 == k2 != 0 is a different case: the
+    # ratio diverges and the shape index is legitimately +-1, so only the fully
+    # degenerate one is forced to zero.
+    denom = k1 - k2
+    degenerate = denom == 0
+    si = np.zeros_like(k1)
+    np.divide(k1 + k2, denom, out=si, where=~degenerate)
     si = np.arctan(si) * (2 / np.pi)
+    si[degenerate & (k1 > 0)] = 1.0
+    si[degenerate & (k1 < 0)] = -1.0
     si = si.reshape(-1, 1)
 
-    hks = compute_HKS(evecs, evals, num_signatures)
+    if evecs is None:
+        # Without the eigenbasis the signature is undefined; its columns stay so
+        # that the feature width does not depend on whether operators were built.
+        hks = np.zeros((len(verts), num_signatures), dtype=gauss_curvs.dtype)
+    else:
+        hks = compute_HKS(evecs, evals, num_signatures)
     geom_feats = np.concatenate([gauss_curvs, mean_curvs, si, hks, vnormals], axis=-1)
+    if wire_mask is not None:
+        # HKS stays: it comes from the mixed-dimensional Laplacian and is the one
+        # geometric signal that is meaningful along a wire.
+        geom_feats[wire_mask, :3] = 0.0
+        geom_feats[wire_mask, 3 + num_signatures :] = 0.0
     return geom_feats
 
 
@@ -139,14 +181,20 @@ class SurfaceObject(Data, FeaturesHolder):
             self.vnormals = None
 
     def from_numpy(self, device="cpu"):
+        # A surface built without operators drops those keys entirely, PyG
+        # deleting any attribute set to None.
         for attr_name in ["verts", "faces", "evals", "evecs", "vnormals"]:
-            attr_value = getattr(self, attr_name)
+            attr_value = getattr(self, attr_name, None)
+            if attr_value is None:
+                continue
             setattr(
                 self, attr_name, diff_utils.safe_to_torch(attr_value).to(device=device)
             )
 
         for attr_name in ["L", "mass", "gradX", "gradY"]:
-            attr_value = getattr(self, attr_name)
+            attr_value = getattr(self, attr_name, None)
+            if attr_value is None:
+                continue
             setattr(
                 self,
                 attr_name,
@@ -156,11 +204,15 @@ class SurfaceObject(Data, FeaturesHolder):
 
     def numpy(self):
         for attr_name in ["verts", "faces", "evals", "evecs", "vnormals"]:
-            attr_value = getattr(self, attr_name)
+            attr_value = getattr(self, attr_name, None)
+            if attr_value is None:
+                continue
             setattr(self, attr_name, diff_utils.toNP(attr_value))
 
         for attr_name in ["L", "mass", "gradX", "gradY"]:
-            attr_value = getattr(self, attr_name)
+            attr_value = getattr(self, attr_name, None)
+            if attr_value is None:
+                continue
             setattr(self, attr_name, diff_utils.sparse_pyg_to_np(attr_value))
         return self
 
@@ -225,15 +277,24 @@ class SurfaceObject(Data, FeaturesHolder):
             geom_feats = get_geom_feats(
                 self.verts,
                 self.faces,
-                self.evecs,
-                self.evals,
+                getattr(self, "evecs", None),
+                getattr(self, "evals", None),
                 self.vnormals,
+                wire_mask=getattr(self, "wire_mask", None),
             )
 
         if geom_feats is None:
             raise RuntimeError("Curvature calculation failed for current protein.")
 
         self.features.add_named_features("geom_feats", geom_feats)
+
+    def drop_normal_feats(self):
+        """Drop the normal, the last three columns of ``geom_feats``.
+
+        Its components depend on the coordinate frame of the input structure.
+        """
+        geom_feats = self.features.named_features["geom_feats"]
+        self.features.add_named_features("geom_feats", geom_feats[:, :-3])
 
     @classmethod
     def from_verts_faces(
@@ -252,37 +313,76 @@ class SurfaceObject(Data, FeaturesHolder):
         use_poisson=False,
         poisson_high_precision=True,
         tufting=False,
+        wire_edges=None,
+        wire_widths=None,
+        skip_operators=False,
+        mesh_edges=False,
     ):
         from alphasurf.protein.create_operators import compute_operators, vertex_normals
-        from alphasurf.protein.create_surface import mesh_simplification
+        from alphasurf.protein.create_surface import (
+            filter_components_with_wire,
+            mesh_simplification,
+            untuft_with_wire,
+        )
         from alphasurf.utils.timing_stats import Timer
 
         verts = diff_utils.toNP(verts)
         faces = diff_utils.toNP(faces).astype(np.int32)
         with Timer("mesh_processing"):
-            verts, faces, drop_ratio, drop_ratio_vertex = mesh_simplification(
-                verts=verts,
-                faces=faces,
-                out_ply=out_ply_path,
-                face_reduction_rate=face_reduction_rate,
-                min_vert_number=min_vert_number,
-                max_vert_number=max_vert_number,
-                use_pymesh=use_pymesh,
-                surface_method=surface_method,
-                obj_name=obj_name,
-                tufting=tufting,
-            )
+            if wire_edges is None:
+                verts, faces, drop_ratio, drop_ratio_vertex = mesh_simplification(
+                    verts=verts,
+                    faces=faces,
+                    out_ply=out_ply_path,
+                    face_reduction_rate=face_reduction_rate,
+                    min_vert_number=min_vert_number,
+                    max_vert_number=max_vert_number,
+                    use_pymesh=use_pymesh,
+                    surface_method=surface_method,
+                    obj_name=obj_name,
+                    tufting=tufting,
+                )
+            else:
+                # Open3d reindexes vertices without exposing the permutation and
+                # deletes the wire-only ones, either of which would desynchronise
+                # wire_edges. The wire path keeps the index space algo2 emitted
+                # and only drops small components, counting wires as links.
+                if not tufting:
+                    verts, faces, wire_edges, wire_widths = untuft_with_wire(
+                        verts, faces, wire_edges, wire_widths
+                    )
+                n_before = len(verts)
+                verts, faces, wire_edges, wire_widths, _ = filter_components_with_wire(
+                    verts, faces, wire_edges, wire_widths
+                )
+                faces = faces.astype(np.int32)
+                drop_ratio = 0.0
+                drop_ratio_vertex = (n_before - len(verts)) / max(n_before, 1)
+
+        # Vertices carried only by a wire have no incident triangle, so neither
+        # their normal nor their curvature is defined.
+        wire_mask = None
+        if wire_edges is not None:
+            wire_mask = np.ones(len(verts), dtype=bool)
+            wire_mask[np.unique(faces)] = False
+
         vnormals = vertex_normals(
-            verts, faces, use_igl=use_igl_normals, name=f" {obj_name}"
+            verts, faces, use_igl=use_igl_normals, name=f" {obj_name}",
+            wire_mask=wire_mask,
         )
 
-        with Timer("compute_operators"):
-            frames, massvec, L, evals, evecs, gradX, gradY = compute_operators(
-                verts,
-                faces,
-                normals=vnormals,
-                use_fem_decomp=use_fem_decomp,
-            )
+        if skip_operators:
+            massvec = L = evals = evecs = gradX = gradY = None
+        else:
+            with Timer("compute_operators"):
+                frames, massvec, L, evals, evecs, gradX, gradY = compute_operators(
+                    verts,
+                    faces,
+                    normals=vnormals,
+                    use_fem_decomp=use_fem_decomp,
+                    wire_edges=wire_edges,
+                    wire_widths=wire_widths,
+                )
 
         poisson_kwargs = {}
         if use_poisson:
@@ -313,6 +413,158 @@ class SurfaceObject(Data, FeaturesHolder):
         )
         surface.drop_ratio = drop_ratio
         surface.drop_ratio_vertex = drop_ratio_vertex
+        surface.wire_mask = wire_mask
+        if mesh_edges:
+            surface.edge_index = triangulation_edges(faces, wire_edges)
+        return surface
+
+    @classmethod
+    def from_patch_graph(
+        cls,
+        patch_graph,
+        k_eig=128,
+        min_area=0.0,
+        cells=False,
+        use_shape_feats=True,
+        mesh_edges=False,
+    ):
+        """Surface with one node per spherical patch of ``patch_graph``.
+
+        Patches smaller than ``min_area`` are Kron-reduced out of the operators and
+        dropped. The geometry features are stored as ``geom_feats`` and each node's
+        parent atom in ``vert_atom_ids``; features are left unexpanded. ``cells``
+        attaches the arcs and corners of ``patch_cell_complex``. Set
+        ``use_shape_feats=False`` to omit the four per-patch shape descriptors
+        and keep only HKS and normals. ``mesh_edges`` stores the patch adjacency,
+        both directions, as ``edge_index`` for `SurfaceGVPBlock`.
+        """
+        operators = build_patch_operators(patch_graph, k_eig=k_eig, min_area=min_area)
+        if cells:
+            if patch_graph.cells is None:
+                raise ValueError("cells need a patch graph exported with its arcs")
+            if operators.kept_patches.size < patch_graph.num_patches:
+                raise ValueError("cells need min_area=0, which keeps every patch")
+            cell_complex = patch_cell_complex(patch_graph)
+        fields = operators.diffusionnet_fields()
+        n_patches = patch_graph.num_patches
+
+        patch_features = None
+        if use_shape_feats:
+            # Curvature is constant per atom type on spherical patches, so the
+            # per-patch shape is described by its extent instead.
+            area = patch_graph.patch_area
+            exposed_fraction = area / (4.0 * np.pi * patch_graph.patch_radius**2)
+            boundary_length = np.zeros(n_patches)
+            np.add.at(
+                boundary_length, patch_graph.edge_index[0], patch_graph.shared_arc_length
+            )
+            np.add.at(
+                boundary_length, patch_graph.edge_index[1], patch_graph.shared_arc_length
+            )
+            # Areas and boundary ratios span several orders of magnitude.
+            log_area = np.log(area)
+            log_boundary_area_ratio = np.log(boundary_length / area)
+
+            # Spherical patches are convex inside; concavity lives on the arcs where
+            # the normal jumps. Signed dihedral angle per arc (negative = concave),
+            # averaged over a patch's arcs weighted by arc length.
+            source, target = patch_graph.edge_index
+            normals = patch_graph.patch_normal
+            centers = patch_graph.patch_center
+            cos_angle = np.clip(
+                np.sum(normals[source] * normals[target], axis=1), -1.0, 1.0
+            )
+            angle = np.arccos(cos_angle)
+            orientation = np.sum(
+                (normals[target] - normals[source]) * (centers[target] - centers[source]),
+                axis=1,
+            )
+            angle = np.where(orientation < 0.0, -angle, angle)
+            both_valid = (
+                patch_graph.patch_normal_valid[source]
+                & patch_graph.patch_normal_valid[target]
+            )
+            weighted_angle = np.where(
+                both_valid, angle * patch_graph.shared_arc_length, 0.0
+            )
+            junction_angle = np.zeros(n_patches)
+            np.add.at(junction_angle, source, weighted_angle)
+            np.add.at(junction_angle, target, weighted_angle)
+            junction_angle /= np.maximum(boundary_length, 1e-12)
+
+            patch_features = np.column_stack(
+                (log_area, exposed_fraction, log_boundary_area_ratio, junction_angle)
+            )
+        kept = operators.kept_patches
+        if kept.size < n_patches:
+            # Features describe each patch's own extent and arcs, so they are
+            # measured on the full graph before the eliminated slivers are dropped.
+            kept_mask = np.zeros(n_patches, dtype=bool)
+            kept_mask[kept] = True
+            patch_graph = induced_patch_subgraph(patch_graph, kept_mask)
+            if patch_features is not None:
+                patch_features = patch_features[kept]
+        normals = patch_graph.patch_normal
+
+        # compute_HKS skips one constant mode; drop the others of a disconnected graph.
+        first_mode = max(int(np.count_nonzero(operators.eigenvalues < 1e-8)) - 1, 0)
+        hks = compute_HKS(
+            operators.eigenvectors[:, first_mode:], operators.eigenvalues[first_mode:], 16
+        )
+
+        feat_blocks = (
+            (patch_features, hks, normals)
+            if patch_features is not None
+            else (hks, normals)
+        )
+        geometry_features = np.concatenate(feat_blocks, axis=1).astype(np.float32)
+
+        surface = cls(
+            verts=patch_graph.patch_center.astype(np.float32),
+            faces=np.empty((0, 3), dtype=np.int64),
+            mass=fields["mass"],
+            L=fields["L"],
+            evals=fields["evals"],
+            evecs=fields["evecs"],
+            gradX=fields["gradX"],
+            gradY=fields["gradY"],
+            vnormals=normals.astype(np.float32),
+        )
+        surface.features.add_named_features("geom_feats", geometry_features)
+        surface.drop_ratio = 0.0
+        surface.drop_ratio_vertex = 0.0
+        surface.from_numpy()
+
+        surface.vert_atom_ids = torch.from_numpy(patch_graph.patch_atom_index).long()
+        surface.patch_area = torch.from_numpy(patch_graph.patch_area.astype(np.float32))
+        surface.patch_radius = torch.from_numpy(
+            patch_graph.patch_radius.astype(np.float32)
+        )
+        surface.patch_sphere_center = torch.from_numpy(
+            patch_graph.patch_sphere_center.astype(np.float32)
+        )
+        surface.patch_area_centroid = torch.from_numpy(
+            patch_graph.patch_area_centroid.astype(np.float32)
+        )
+        surface.patch_normal_valid = torch.from_numpy(patch_graph.patch_normal_valid)
+        surface.patch_arc_count = torch.from_numpy(
+            patch_graph.arc_count.astype(np.int64)
+            if patch_graph.arc_count is not None
+            else np.ones(patch_graph.num_edges, dtype=np.int64)
+        )
+        surface.patch_edge_index = torch.from_numpy(
+            patch_graph.edge_index.astype(np.int64)
+        )
+        if mesh_edges:
+            surface.edge_index = torch.cat(
+                [surface.patch_edge_index, surface.patch_edge_index.flip(0)], dim=1
+            )
+        surface.shared_arc_length = torch.from_numpy(
+            patch_graph.shared_arc_length.astype(np.float32)
+        )
+        if cells:
+            for key, value in cell_complex.items():
+                setattr(surface, key, torch.from_numpy(value))
         return surface
 
     @classmethod
@@ -364,6 +616,16 @@ class SurfaceObject(Data, FeaturesHolder):
             return (0, 1)
         else:
             return Data.__cat_dim__(None, key, value, *args, **kwargs)
+
+    def __inc__(self, key, value, *args, **kwargs):
+        # Arc and corner indices count cells, not patches.
+        if key == "arc_corner_index":
+            return torch.tensor([[len(self.arc_attr)], [len(self.corner_attr)]])
+        if key == "arc_pair_index":
+            return len(self.arc_attr)
+        if key == "arc_pair_corner":
+            return len(self.corner_attr)
+        return super().__inc__(key, value, *args, **kwargs)
 
 
 class SurfaceBatch(Batch):

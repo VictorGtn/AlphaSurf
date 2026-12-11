@@ -137,6 +137,12 @@ def setup_test_loader(cfg, test_setting):
         interface_distance_surface=float(cfg.interface_distance_surface),
         surface_neg_to_pos_ratio=float(cfg.surface_neg_to_pos_ratio),
     )
+    # The datamodule applies this when training; the dataset is built directly
+    # here, so without it the class default wins and surfaces carrying no
+    # vert_atom_ids fail.
+    dataset.SURFACE_LABEL_MODE = getattr(
+        on_fly_cfg if on_fly_cfg is not None else cfg, "surface_label_mode", "atom"
+    )
 
     return torch.utils.data.DataLoader(
         dataset,

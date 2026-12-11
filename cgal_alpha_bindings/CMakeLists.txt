@@ -20,12 +20,14 @@ pybind11_add_module(cgal_alpha_raw EXCLUDE_FROM_ALL cgal_alpha_raw.cpp)
 pybind11_add_module(cgal_alpha_tagged EXCLUDE_FROM_ALL cgal_alpha_tagged.cpp)
 pybind11_add_module(cgal_pmp_repair EXCLUDE_FROM_ALL cgal_pmp_repair.cpp)
 pybind11_add_module(cgal_alpha_edge_analysis EXCLUDE_FROM_ALL cgal_alpha_edge_analysis.cpp)
+pybind11_add_module(cgal_alpha_algo2_wire EXCLUDE_FROM_ALL cgal_alpha_bindings_algo2_wire.cpp)
 
 target_link_libraries(cgal_alpha_algo2 PRIVATE CGAL::CGAL)
 target_link_libraries(cgal_alpha_raw PRIVATE CGAL::CGAL)
 target_link_libraries(cgal_alpha_tagged PRIVATE CGAL::CGAL)
 target_link_libraries(cgal_pmp_repair PRIVATE CGAL::CGAL)
 target_link_libraries(cgal_alpha_edge_analysis PRIVATE CGAL::CGAL)
+target_link_libraries(cgal_alpha_algo2_wire PRIVATE CGAL::CGAL)
 
 # Optional targets, built only when SBL_ROOT points at an SBL checkout
 # (https://sbl.inria.fr). Surface generation does not use them.

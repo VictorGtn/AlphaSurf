@@ -1,0 +1,9 @@
+name: pronet_gvpencoder_depth5
+
+blocks:
+  - ${input_encoder_gvp}
+  - ${pronet|gvp}
+  - ${pronet|gvp}
+  - ${pronet|gvp}
+  - ${pronet|gvp}
+  - ${pronet|gvp}

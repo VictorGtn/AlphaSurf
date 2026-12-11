@@ -34,6 +34,18 @@ logger = logging.getLogger(__name__)
 
 BACKBONE_ATOM_NAMES = {"N", "CA", "C", "O", "CB"}
 
+# Keys only some generations of the precompute write: older caches hold
+# vert_res_ids, ones written since hold vert_atom_ids and b_factor. A batch
+# mixing two vintages has no common key set for PyG to collate, so the disk
+# loader drops them. Nothing reads them from a cache — surface_label_mode=
+# residue asserts on a missing parent map rather than taking a stale one, and
+# the b-factor is only ever read back from the PDB.
+_MIXED_VINTAGE_SURFACE_KEYS = ("vert_res_ids", "vert_atom_ids")
+_MIXED_VINTAGE_GRAPH_KEYS = ("b_factor",)
+
+# Radii of the N/CA/C-only surface, shared with the s3f_exact alpha surfaces.
+BACKBONE_SURFACE_RADII = {"N": 1.65, "CA": 1.87, "C": 1.76}
+
 # Ideal alanine geometry from the Dunbrack-derived internal-coordinate
 # statistics distributed with Biopython (Ala N-CA-CB and CB-CA-C hedrons).
 # The placement itself follows the closed-form construction described in SBL's
@@ -109,6 +121,7 @@ class ProteinLoader:
         # Extract feature keys once (avoid mutation during load)
         self._surface_feat_keys = self._get_feat_keys(surface_config)
         self._surface_oh_keys = self._get_oh_keys(surface_config)
+        self._zero_surface_feats = bool(getattr(surface_config, "zero_feats", False))
         self._graph_feat_keys = self._get_feat_keys(graph_config)
         self._graph_oh_keys = self._get_oh_keys(graph_config)
 
@@ -123,6 +136,23 @@ class ProteinLoader:
         if config is None:
             return "all"
         return getattr(config, "oh_keys", "all")
+
+    def _expand_surface_features(self, surface) -> None:
+        """Build ``surface.x``, without the normal when ``use_normal_feats`` is false."""
+        if not getattr(self.surface_config, "use_normal_feats", True):
+            surface.drop_normal_feats()
+        with torch.no_grad():
+            surface.expand_features(
+                remove_feats=True,
+                feature_keys=self._surface_feat_keys,
+                oh_keys=self._surface_oh_keys,
+            )
+
+    def _append_side_chain_embs(self, graph: Data) -> None:
+        """Append ProNet's side-chain torsions (sin/cos of chi1-chi4) to graph.x."""
+        if getattr(self.graph_config, "use_side_chain_embs", False):
+            side_chain_embs = graph.misc_features["pronet_features"].side_chain_embs
+            graph.x = torch.cat([graph.x, side_chain_embs], dim=1)
 
     def load(
         self,
@@ -167,6 +197,11 @@ class ProteinLoader:
 
         if protein is None:
             return None
+
+        # Keeps the width, drops the information: the surface branch then reads
+        # nothing but the geometry of its own edges.
+        if self._zero_surface_feats and protein.has_surface():
+            protein.surface.x = torch.zeros_like(protein.surface.x)
 
         if not protein.validate():
             return None
@@ -224,15 +259,16 @@ class ProteinLoader:
 
         # Expand features (critical for creating .x attribute for batching)
         if surface is not None:
+            for key in _MIXED_VINTAGE_SURFACE_KEYS:
+                if key in surface:
+                    del surface[key]
             if hasattr(surface, "features") and surface.features is not None:
-                with torch.no_grad():
-                    surface.expand_features(
-                        remove_feats=True,
-                        feature_keys=self._surface_feat_keys,
-                        oh_keys=self._surface_oh_keys,
-                    )
+                self._expand_surface_features(surface)
 
         if graph is not None:
+            for key in _MIXED_VINTAGE_GRAPH_KEYS:
+                if key in graph:
+                    del graph[key]
             if "node_len" not in graph.keys():
                 graph.node_len = len(graph.node_pos)
 
@@ -262,6 +298,7 @@ class ProteinLoader:
                         feature_keys=feat_keys,
                         oh_keys=self._graph_oh_keys,
                     )
+                self._append_side_chain_embs(graph)
 
         # Populate metadata from graph if available (for disk mode full-atom interface)
         metadata = {}
@@ -769,10 +806,24 @@ class ProteinLoader:
         use_igl_normals = getattr(cfg, "use_igl_normals", False)
         nanoshaper_grid_scale = getattr(cfg, "nanoshaper_grid_scale", 0.3)
         edtsurf_grid_scale = getattr(cfg, "edtsurf_grid_scale", 0.5)
-        edtsurf_surface_mode = getattr(cfg, "edtsurf_surface_mode", 2)
         use_poisson = getattr(cfg, "use_poisson", False)
         poisson_high_precision = getattr(cfg, "poisson_high_precision", True)
-        tufting = getattr(cfg, "tufting", False)
+        tufting = getattr(cfg, "tufting", True)
+        # The eigensolve is two thirds of the loader's cost and only the
+        # DiffusionNet and S3F branches read its output, so an encoder reading
+        # the mesh as a point cloud can skip it. The HKS columns are then zero.
+        skip_operators = getattr(cfg, "skip_operators", False)
+        # The mesh 1-ring, which SurfaceGVPBlock(connectivity="mesh") reads in
+        # place of a proximity graph. Off by default: only that block uses it.
+        mesh_edges = getattr(cfg, "mesh_edges", False)
+        # Keep only the wires joining two triangle components, tested on the
+        # whole surface before patch extraction ("surface") or on the extracted
+        # patch ("patch"); None keeps every wire.
+        wire_necks = getattr(cfg, "wire_necks", None)
+        if wire_necks not in (None, "surface", "patch"):
+            raise ValueError(
+                f"wire_necks must be None, 'surface' or 'patch', got {wire_necks!r}"
+            )
 
         try:
             if surface_method == "patch_graph":
@@ -791,6 +842,13 @@ class ProteinLoader:
             ):
                 extra_kwargs["atom_pos"] = parsed_arrays[5]
                 extra_kwargs["atom_radius"] = parsed_arrays[7]
+                if getattr(cfg, "backbone_surface", False):
+                    keep = np.isin(parsed_arrays[3], list(BACKBONE_SURFACE_RADII))
+                    extra_kwargs["atom_pos"] = parsed_arrays[5][keep]
+                    extra_kwargs["atom_radius"] = np.array(
+                        [BACKBONE_SURFACE_RADII[n] for n in parsed_arrays[3][keep]],
+                        dtype=np.float32,
+                    )
 
             uses_precomputed_msms = (
                 surface_method == "msms" and precomputed_patches_dir is not None
@@ -800,6 +858,7 @@ class ProteinLoader:
             )
 
             if should_extract_patch:
+                wire_edges = wire_widths = None
                 if uses_precomputed_msms and pocket_name:
                     patch_path = os.path.join(
                         precomputed_patches_dir, f"{pocket_name}.pt"
@@ -814,9 +873,11 @@ class ProteinLoader:
                 else:
                     from alphasurf.protein.create_surface import (
                         pdb_to_alpha_complex,
+                        pdb_to_alpha_complex_wire,
                         pdb_to_edtsurf,
                         pdb_to_nanoshaper,
                         pdb_to_surf_with_min,
+                        wire_joins_components,
                     )
 
                     from alphasurf.utils.timing_stats import Timer
@@ -836,11 +897,19 @@ class ProteinLoader:
                                 atom_pos=extra_kwargs.get("atom_pos"),
                                 atom_radius=extra_kwargs.get("atom_radius"),
                             )
+                        elif surface_method == "alpha_complex_wire":
+                            verts, faces, wire_edges, wire_widths = (
+                                pdb_to_alpha_complex_wire(
+                                    pdb_path,
+                                    alpha_value=alpha_value,
+                                    atom_pos=extra_kwargs.get("atom_pos"),
+                                    atom_radius=extra_kwargs.get("atom_radius"),
+                                )
+                            )
                         elif surface_method == "edtsurf":
                             verts, faces = pdb_to_edtsurf(
                                 pdb_path,
                                 grid_scale=edtsurf_grid_scale,
-                                surface_mode=edtsurf_surface_mode,
                             )
                         elif surface_method == "nanoshaper":
                             verts, faces = pdb_to_nanoshaper(
@@ -854,17 +923,34 @@ class ProteinLoader:
                                 f"Unknown surface method: {surface_method}"
                             )
 
+                    if wire_edges is not None and wire_necks == "surface":
+                        keep = wire_joins_components(len(verts), faces, wire_edges)
+                        wire_edges, wire_widths = wire_edges[keep], wire_widths[keep]
+
                     if self.patch_extractor is not None and pocket_name is not None:
                         with Timer("patch_extraction"):
                             result = self.patch_extractor.extract_patch(
-                                verts, faces, pocket_name
+                                verts, faces, pocket_name, wire_edges=wire_edges
                             )
                         if result is None:
                             logger.debug("Patch extraction failed for %s", pocket_name)
                             return None
-                        patch_verts, patch_faces = result
+                        patch_verts, patch_faces = result[:2]
+                        if wire_edges is not None:
+                            # Wires with both ends in the patch, renumbered as
+                            # _subset_mesh renumbers the kept vertices.
+                            vertex_mask = result[2]
+                            keep = vertex_mask[wire_edges].all(axis=1)
+                            wire_edges = (np.cumsum(vertex_mask) - 1)[wire_edges[keep]]
+                            wire_widths = wire_widths[keep]
                     else:
                         patch_verts, patch_faces = verts, faces
+
+                    if wire_edges is not None and wire_necks == "patch":
+                        keep = wire_joins_components(
+                            len(patch_verts), patch_faces, wire_edges
+                        )
+                        wire_edges, wire_widths = wire_edges[keep], wire_widths[keep]
 
                 # Mesh noise must land before the operators are computed. A no-op
                 # unless the mode is independent, joint_mesh or alpha_joint_mesh.
@@ -884,17 +970,24 @@ class ProteinLoader:
                     use_poisson=use_poisson,
                     poisson_high_precision=poisson_high_precision,
                     tufting=tufting,
+                    wire_edges=wire_edges,
+                    wire_widths=wire_widths,
+                    skip_operators=skip_operators,
+                    mesh_edges=mesh_edges,
                 )
 
                 surface.add_geom_feats()
             else:
                 from alphasurf.protein.create_surface import (
                     pdb_to_alpha_complex,
+                    pdb_to_alpha_complex_wire,
                     pdb_to_edtsurf,
                     pdb_to_nanoshaper,
                     pdb_to_surf_with_min,
+                    wire_joins_components,
                 )
 
+                wire_edges = wire_widths = None
                 if surface_method == "msms":
                     verts, faces = pdb_to_surf_with_min(
                         pdb_path,
@@ -909,11 +1002,17 @@ class ProteinLoader:
                         atom_pos=extra_kwargs.get("atom_pos"),
                         atom_radius=extra_kwargs.get("atom_radius"),
                     )
+                elif surface_method == "alpha_complex_wire":
+                    verts, faces, wire_edges, wire_widths = pdb_to_alpha_complex_wire(
+                        pdb_path,
+                        alpha_value=alpha_value,
+                        atom_pos=extra_kwargs.get("atom_pos"),
+                        atom_radius=extra_kwargs.get("atom_radius"),
+                    )
                 elif surface_method == "edtsurf":
                     verts, faces = pdb_to_edtsurf(
                         pdb_path,
                         grid_scale=edtsurf_grid_scale,
-                        surface_mode=edtsurf_surface_mode,
                     )
                 elif surface_method == "nanoshaper":
                     verts, faces = pdb_to_nanoshaper(
@@ -924,6 +1023,10 @@ class ProteinLoader:
                     )
                 else:
                     raise ValueError(f"Unknown surface method: {surface_method}")
+
+                if wire_edges is not None and wire_necks is not None:
+                    keep = wire_joins_components(len(verts), faces, wire_edges)
+                    wire_edges, wire_widths = wire_edges[keep], wire_widths[keep]
 
                 # Mesh noise must land before the operators are computed. A no-op
                 # unless the mode is independent, joint_mesh or alpha_joint_mesh.
@@ -941,6 +1044,10 @@ class ProteinLoader:
                     use_poisson=use_poisson,
                     poisson_high_precision=poisson_high_precision,
                     tufting=tufting,
+                    wire_edges=wire_edges,
+                    wire_widths=wire_widths,
+                    skip_operators=skip_operators,
+                    mesh_edges=mesh_edges,
                 )
 
                 surface.add_geom_feats()
@@ -966,13 +1073,7 @@ class ProteinLoader:
                     surface.vert_atom_types = vert_atom_types
 
             surface.from_numpy()
-
-            with torch.no_grad():
-                surface.expand_features(
-                    remove_feats=True,
-                    feature_keys=self._surface_feat_keys,
-                    oh_keys=self._surface_oh_keys,
-                )
+            self._expand_surface_features(surface)
 
             return surface
 
@@ -994,7 +1095,6 @@ class ProteinLoader:
             return None
 
         from alphasurf.protein.patch_operators import (
-            build_patch_operators,
             extract_patch_graph,
             induced_patch_subgraph,
             load_patch_graph,
@@ -1008,6 +1108,8 @@ class ProteinLoader:
         atom_radius = parsed_arrays[7]
         probe_radius = getattr(cfg, "patch_probe_radius", 1.4)
         k_eig = getattr(cfg, "k_eig", 128)
+        min_area = getattr(cfg, "patch_min_area", 0.0)
+        split_borders = getattr(cfg, "patch_split_borders", False)
 
         patch_graph_dir = getattr(cfg, "patch_graph_dir", None)
         cache_path = (
@@ -1015,7 +1117,8 @@ class ProteinLoader:
             if patch_graph_dir
             else None
         )
-        cache_is_compatible = not (
+        # Cached graphs are unsplit and noise-free.
+        cache_is_compatible = not split_borders and not (
             self.noise_augmentor is not None and self.noise_augmentor.enabled
         )
         if cache_path and cache_is_compatible and os.path.exists(cache_path):
@@ -1032,6 +1135,7 @@ class ProteinLoader:
                 atom_radius,
                 alpha=alpha_value,
                 probe_radius=probe_radius,
+                split_borders=split_borders,
             )
 
         use_whole_surfaces = getattr(cfg, "use_whole_surfaces", True)
@@ -1055,18 +1159,20 @@ class ProteinLoader:
             max_radius = self.patch_extractor.max_radius
             if max_radius is None:
                 max_radius = float(distances.max())
+            # Only patches that survive sliver elimination count towards the minimum.
+            large = patch_graph.patch_area >= min_area
             selected_mask = None
             while radius <= max_radius:
                 candidate_mask = distances <= radius
-                if np.count_nonzero(candidate_mask) >= min_patches:
+                if np.count_nonzero(candidate_mask & large) >= min_patches:
                     selected_mask = self._largest_patch_graph_component(
                         patch_graph, candidate_mask
                     )
-                    if np.count_nonzero(selected_mask) >= min_patches:
+                    if np.count_nonzero(selected_mask & large) >= min_patches:
                         break
                 radius += 2.0
 
-            if selected_mask is None or np.count_nonzero(selected_mask) < min_patches:
+            if selected_mask is None or np.count_nonzero(selected_mask & large) < min_patches:
                 logger.warning(
                     "Patch-graph extraction failed for %s: fewer than %d patches "
                     "within %.1f A",
@@ -1077,72 +1183,22 @@ class ProteinLoader:
                 return None
             patch_graph = induced_patch_subgraph(patch_graph, selected_mask)
 
-        operators = build_patch_operators(patch_graph, k_eig=k_eig)
-        fields = operators.diffusionnet_fields()
-        n_patches = patch_graph.num_patches
-
-        # Curvature is constant per atom type on spherical patches, so the
-        # per-patch shape is described by its extent instead.
-        area = patch_graph.patch_area
-        exposed_fraction = area / (4.0 * np.pi * patch_graph.patch_radius**2)
-        boundary_length = np.zeros(n_patches)
-        np.add.at(boundary_length, patch_graph.edge_index[0], patch_graph.shared_arc_length)
-        np.add.at(boundary_length, patch_graph.edge_index[1], patch_graph.shared_arc_length)
-        # Areas and boundary ratios span several orders of magnitude.
-        log_area = np.log(area)
-        log_boundary_area_ratio = np.log(boundary_length / area)
-
-        # Spherical patches are convex inside; concavity lives on the arcs where
-        # the normal jumps. Signed dihedral angle per arc (negative = concave),
-        # averaged over a patch's arcs weighted by arc length.
-        source, target = patch_graph.edge_index
-        normals = patch_graph.patch_normal
-        centers = patch_graph.patch_center
-        cos_angle = np.clip(np.sum(normals[source] * normals[target], axis=1), -1.0, 1.0)
-        angle = np.arccos(cos_angle)
-        orientation = np.sum(
-            (normals[target] - normals[source]) * (centers[target] - centers[source]), axis=1
+        surface = SurfaceObject.from_patch_graph(
+            patch_graph,
+            k_eig=k_eig,
+            min_area=min_area,
+            use_shape_feats=getattr(cfg, "patch_use_shape_feats", True),
+            mesh_edges=getattr(cfg, "mesh_edges", False),
         )
-        angle = np.where(orientation < 0.0, -angle, angle)
-        both_valid = patch_graph.patch_normal_valid[source] & patch_graph.patch_normal_valid[target]
-        weighted_angle = np.where(both_valid, angle * patch_graph.shared_arc_length, 0.0)
-        junction_angle = np.zeros(n_patches)
-        np.add.at(junction_angle, source, weighted_angle)
-        np.add.at(junction_angle, target, weighted_angle)
-        junction_angle /= np.maximum(boundary_length, 1e-12)
-
-        hks_times = np.geomspace(0.1, 1000.0, 16)
-        hks_phase = np.exp(-operators.eigenvalues[None, :] * hks_times[:, None])
-        hks = (operators.eigenvectors**2) @ hks_phase.T
-        hks /= np.maximum(hks.mean(axis=0, keepdims=True), 1e-12)
-
-        geometry_features = np.concatenate(
-            (
-                log_area[:, None],
-                exposed_fraction[:, None],
-                log_boundary_area_ratio[:, None],
-                junction_angle[:, None],
-                hks,
-                normals,
-            ),
-            axis=1,
-        ).astype(np.float32)
-
-        surface = SurfaceObject(
-            verts=patch_graph.patch_center.astype(np.float32),
-            faces=np.empty((0, 3), dtype=np.int64),
-            mass=fields["mass"],
-            L=fields["L"],
-            evals=fields["evals"],
-            evecs=fields["evecs"],
-            gradX=fields["gradX"],
-            gradY=fields["gradY"],
-            vnormals=normals.astype(np.float32),
-        )
-        surface.features.add_named_features("geom_feats", geometry_features)
+        if getattr(cfg, "patch_label_on_vdw", False):
+            # Interface labels read each patch's direction on the van der Waals
+            # sphere: the SAS points of two touching chains cross over.
+            center = surface.patch_sphere_center
+            scale = (surface.patch_radius - probe_radius) / surface.patch_radius
+            surface.label_points = center + (surface.verts - center) * scale[:, None]
 
         # Each patch belongs to one atom, so atom chemistry is exact on the node.
-        parent = patch_graph.patch_atom_index
+        parent = surface.vert_atom_ids.numpy()
         surface.features.add_named_oh_features(
             "atom_types", np.asarray(atom_types)[parent], nclasses=12
         )
@@ -1155,44 +1211,8 @@ class ProteinLoader:
             surface.features.add_named_features(
                 "charge", np.asarray(atom_charge, dtype=np.float32)[parent].reshape(-1, 1)
             )
-        surface.drop_ratio = 0.0
-        surface.drop_ratio_vertex = 0.0
-        surface.from_numpy()
-
-        parent_atoms = torch.from_numpy(patch_graph.patch_atom_index).long()
-        surface.vert_atom_ids = parent_atoms
-        surface.vert_atom_types = torch.from_numpy(
-            np.asarray(atom_types)[patch_graph.patch_atom_index]
-        ).long()
-        surface.patch_area = torch.from_numpy(patch_graph.patch_area.astype(np.float32))
-        surface.patch_radius = torch.from_numpy(
-            patch_graph.patch_radius.astype(np.float32)
-        )
-        surface.patch_sphere_center = torch.from_numpy(
-            patch_graph.patch_sphere_center.astype(np.float32)
-        )
-        surface.patch_area_centroid = torch.from_numpy(
-            patch_graph.patch_area_centroid.astype(np.float32)
-        )
-        surface.patch_normal_valid = torch.from_numpy(patch_graph.patch_normal_valid)
-        surface.patch_arc_count = torch.from_numpy(
-            patch_graph.arc_count.astype(np.int64)
-            if patch_graph.arc_count is not None
-            else np.ones(patch_graph.num_edges, dtype=np.int64)
-        )
-        surface.patch_edge_index = torch.from_numpy(
-            patch_graph.edge_index.astype(np.int64)
-        )
-        surface.shared_arc_length = torch.from_numpy(
-            patch_graph.shared_arc_length.astype(np.float32)
-        )
-
-        with torch.no_grad():
-            surface.expand_features(
-                remove_feats=True,
-                feature_keys=self._surface_feat_keys,
-                oh_keys=self._surface_oh_keys,
-            )
+        surface.vert_atom_types = torch.from_numpy(np.asarray(atom_types)[parent]).long()
+        self._expand_surface_features(surface)
         return surface
 
     @staticmethod
@@ -1275,6 +1295,7 @@ class ProteinLoader:
                     feature_keys=feat_keys,
                     oh_keys=self._graph_oh_keys,
                 )
+            self._append_side_chain_embs(graph)
 
             return graph
 
