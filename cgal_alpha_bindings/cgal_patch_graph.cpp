@@ -2366,63 +2366,6 @@ py::dict patch_graph_to_dict(const Patch_graph &graph) {
     }
     output["patch_parent"] = std::move(parents);
   }
-
-  // The cell complex: every arc on its own, and the corners where arcs end,
-  // numbered over the corners some arc uses. The exact path keeps no boundary
-  // arcs, so it has none.
-  if (graph.boundary_arcs.size() == graph.arcs.size()) {
-    const std::size_t arc_total = graph.arcs.size();
-    std::vector<std::int64_t> corner_of_point(graph.boundary_points.size(), -1);
-    std::vector<std::size_t> corner_points;
-    const auto corner = [&](std::int64_t point) {
-      if (point < 0) {
-        return std::int64_t{-1};
-      }
-      std::int64_t &id = corner_of_point[static_cast<std::size_t>(point)];
-      if (id < 0) {
-        id = static_cast<std::int64_t>(corner_points.size());
-        corner_points.push_back(static_cast<std::size_t>(point));
-      }
-      return id;
-    };
-    py::array_t<std::int64_t> arc_patch(
-        std::vector<py::ssize_t>{2, static_cast<py::ssize_t>(arc_total)});
-    py::array_t<std::int64_t> arc_corner(
-        std::vector<py::ssize_t>{2, static_cast<py::ssize_t>(arc_total)});
-    py::array_t<double> arc_length(arc_total);
-    py::array_t<double> arc_sweep(arc_total);
-    py::array_t<bool> arc_is_cut(arc_total);
-    auto arc_patch_out = arc_patch.mutable_unchecked<2>();
-    auto arc_corner_out = arc_corner.mutable_unchecked<2>();
-    auto arc_length_out = arc_length.mutable_unchecked<1>();
-    auto arc_sweep_out = arc_sweep.mutable_unchecked<1>();
-    auto arc_cut_out = arc_is_cut.mutable_unchecked<1>();
-    for (std::size_t i = 0; i < arc_total; ++i) {
-      const Boundary_arc &arc = graph.boundary_arcs[i];
-      arc_patch_out(0, i) = arc.first;
-      arc_patch_out(1, i) = arc.second;
-      arc_corner_out(0, i) = corner(arc.source);
-      arc_corner_out(1, i) = corner(arc.target);
-      arc_length_out(i) = graph.arcs[i].length;
-      arc_sweep_out(i) = arc.sweep;
-      arc_cut_out(i) = arc.cut;
-    }
-    py::array_t<double> corner_positions(std::vector<py::ssize_t>{
-        static_cast<py::ssize_t>(corner_points.size()), 3});
-    auto corner_out = corner_positions.mutable_unchecked<2>();
-    for (std::size_t c = 0; c < corner_points.size(); ++c) {
-      const Vector_3d &at = graph.boundary_points[corner_points[c]];
-      corner_out(c, 0) = at.x;
-      corner_out(c, 1) = at.y;
-      corner_out(c, 2) = at.z;
-    }
-    output["arc_patch"] = std::move(arc_patch);
-    output["arc_corner"] = std::move(arc_corner);
-    output["arc_length"] = std::move(arc_length);
-    output["arc_sweep"] = std::move(arc_sweep);
-    output["arc_is_cut"] = std::move(arc_is_cut);
-    output["corner_point"] = std::move(corner_positions);
-  }
   return output;
 }
 
@@ -2534,15 +2477,5 @@ Returns a dict containing:
 more boundary cycles into pieces, each with its own area, normal and edges, and
 adds the index of each node's patch in the unsplit graph:
   patch_parent:      int64 [N]
-
-The direct construction also returns the cell complex of the boundary: every
-arc on its own (A of them, with the cut arcs of split patches) and the corners
-where arcs end (C of them, where three or more patches meet):
-  arc_patch:         int64 [2, A] the two patches each arc separates
-  arc_corner:        int64 [2, A] its end corners, -1 for a closed circle
-  arc_length:        float64 [A]
-  arc_sweep:         float64 [A] angle swept on its circle
-  arc_is_cut:        bool [A] true for an arc of a cutting plane
-  corner_point:      float64 [C, 3]
 )doc");
 }

@@ -17,14 +17,6 @@ import scipy.sparse.linalg
 
 Array = np.ndarray
 DistanceFunction = Callable[["SurfacePatchGraph"], Array]
-CELL_KEYS = (
-    "arc_patch",
-    "arc_corner",
-    "arc_length",
-    "arc_sweep",
-    "arc_is_cut",
-    "corner_point",
-)
 
 
 @dataclass(frozen=True)
@@ -33,8 +25,7 @@ class SurfacePatchGraph:
 
     ``edge_index`` contains each undirected adjacent pair once. Different
     geometric arcs between the same pair have already been summed in
-    ``shared_arc_length``. ``cells`` holds the binding's per-arc and per-corner
-    arrays (``CELL_KEYS``) when it exported them.
+    ``shared_arc_length``.
     """
 
     patch_area: Array
@@ -50,7 +41,6 @@ class SurfacePatchGraph:
     integrated_conormal: Array
     arc_count: Array | None = None
     node_features: Array | None = None
-    cells: Mapping[str, Array] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -129,11 +119,6 @@ class SurfacePatchGraph:
             shared_arc_length=values["shared_arc_length"],
             integrated_conormal=values["integrated_conormal"],
             arc_count=values.get("arc_count"),
-            cells=(
-                {key: np.asarray(values[key]) for key in CELL_KEYS}
-                if "arc_patch" in values
-                else None
-            ),
             **kwargs,
         )
 
@@ -166,12 +151,6 @@ class SurfacePatchGraph:
         if self.node_features is not None:
             if self.node_features.ndim != 2 or self.node_features.shape[0] != n:
                 raise ValueError("node_features must have shape [N, C]")
-        if self.cells is not None:
-            arc_patch = self.cells["arc_patch"]
-            if arc_patch.ndim != 2 or arc_patch.shape[0] != 2:
-                raise ValueError("arc_patch must have shape [2, A]")
-            if np.any(arc_patch < 0) or np.any(arc_patch >= n):
-                raise ValueError("arc_patch contains an invalid patch index")
 
         if not np.all(np.isfinite(self.patch_area)) or np.any(self.patch_area <= 0):
             raise ValueError("all patch areas must be finite and strictly positive")

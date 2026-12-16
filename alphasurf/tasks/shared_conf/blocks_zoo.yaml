@@ -28,35 +28,6 @@ surface_gvp_mesh:
   dropout: ${model_dropout}
   connectivity: mesh
 
-# DiffusionNet, then messages over the arcs and corners of the patch graph
-# (needs cfg_surface.patch_cells=true). The first block embeds the cells.
-cellular_diffusion_net_first:
-  _target_: alphasurf.network_utils.misc_arch.cellular.CellularDiffusionBlock
-  diffusion: ${diffusion_net}
-  C_width: ${model_hdim}
-  cell_width: 64
-  embed_cells: true
-  dropout: ${model_dropout}
-
-cellular_diffusion_net:
-  _target_: alphasurf.network_utils.misc_arch.cellular.CellularDiffusionBlock
-  diffusion: ${diffusion_net}
-  C_width: ${model_hdim}
-  cell_width: 64
-  embed_cells: false
-  dropout: ${model_dropout}
-
-# DiffusionNet with a wider MLP, matching the parameters of the cellular blocks.
-diffusion_net_wide:
-  _target_: diffusion_net.DiffusionNetBlock
-  C_width: ${model_hdim}
-  mlp_hidden_dims: [256, 256]
-  dropout: ${model_dropout}
-  use_bn: ${eval:'not ${use_layernorm}'}
-  use_layernorm: ${use_layernorm}
-  init_time: ${diff_time_mean}
-  init_std: ${diff_time_std}
-
 poisson_net:
   _target_: alphasurf.network_utils.misc_arch.poissonnet.PoissonNetBlock
   C_width: ${model_hdim}
@@ -198,24 +169,6 @@ surf_gvp_radius|pronet|gvp:
 surf_gvp_mesh|pronet|gvp:
   _target_: alphasurf.networks.ProteinEncoderBlock
   surface_encoder: ${surface_gvp_mesh}
-  graph_encoder: ${pronet_block}
-  message_passing: ${gvp_comm}
-
-cells_first|pronet|gvp:
-  _target_: alphasurf.networks.ProteinEncoderBlock
-  surface_encoder: ${cellular_diffusion_net_first}
-  graph_encoder: ${pronet_block}
-  message_passing: ${gvp_comm}
-
-cells|pronet|gvp:
-  _target_: alphasurf.networks.ProteinEncoderBlock
-  surface_encoder: ${cellular_diffusion_net}
-  graph_encoder: ${pronet_block}
-  message_passing: ${gvp_comm}
-
-wide|pronet|gvp:
-  _target_: alphasurf.networks.ProteinEncoderBlock
-  surface_encoder: ${diffusion_net_wide}
   graph_encoder: ${pronet_block}
   message_passing: ${gvp_comm}
 
