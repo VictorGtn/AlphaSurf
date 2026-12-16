@@ -38,6 +38,7 @@ def build_config(args):
                 "edtsurf_grid_scale": args.grid_scale,
                 "use_igl_normals": False,
                 "tufting": True,
+                "patch_split_borders": True,
             },
             "cfg_surface": {
                 "use_surfaces": True,
@@ -62,7 +63,7 @@ def parse_args():
     parser.add_argument("--patch-dir", type=Path)
     parser.add_argument(
         "--surface-method",
-        choices=("alpha_complex", "edtsurf", "msms", "nanoshaper"),
+        choices=("alpha_complex", "edtsurf", "msms", "nanoshaper", "patch_graph"),
         required=True,
     )
     parser.add_argument("--grid-scale", type=float, default=0.5)

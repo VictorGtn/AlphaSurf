@@ -253,7 +253,7 @@ def _sizes_str(sizes):
     return ";".join(str(int(s)) for s in sorted(sizes, reverse=True))
 
 
-def _run_edtsurf_methods(pdb_abs, method_timeout, surface_mode, result, save_data):
+def _run_edtsurf_methods(pdb_abs, method_timeout, result, save_data):
     for gs in [0.3, 0.4, 0.5]:
         method = f"edtsurf_{gs}"
         try:
@@ -262,7 +262,6 @@ def _run_edtsurf_methods(pdb_abs, method_timeout, surface_mode, result, save_dat
                 method_timeout,
                 pdb_abs,
                 grid_scale=gs,
-                surface_mode=surface_mode,
             )
             if len(verts) == 0 or len(faces) == 0:
                 raise ValueError("empty surface")
@@ -291,7 +290,6 @@ def check_one(args):
         alpha,
         output_dir,
         method_timeout,
-        edtsurf_surface_mode,
         edtsurf_only,
     ) = args
     pdb_name = os.path.basename(pdb_path)
@@ -329,7 +327,6 @@ def check_one(args):
         _run_edtsurf_methods(
             pdb_abs,
             method_timeout,
-            edtsurf_surface_mode,
             result,
             save_data,
         )
@@ -427,7 +424,6 @@ def check_one(args):
     _run_edtsurf_methods(
         pdb_abs,
         method_timeout,
-        edtsurf_surface_mode,
         result,
         save_data,
     )
@@ -747,6 +743,9 @@ class _PlotPaths:
     atom_csv: str
     classify_csv: str = ""
     include_categories: tuple = ("full_atom",)
+    min_atoms: int = 0
+    orphan_partner_csv: str = ""
+    wire_cc_csv: str = ""
 
 
 def _load_category_map(paths):
@@ -771,24 +770,64 @@ def _load_atom_keep(paths):
         }
 
 
+def _load_orphan_sides(paths):
+    """Return chains whose partner parsed as an empty atom array."""
+    if not paths.orphan_partner_csv or not os.path.exists(paths.orphan_partner_csv):
+        return set()
+    partner = {"_L.pdb": "_R.pdb", "_R.pdb": "_L.pdb"}
+    out = set()
+    with open(paths.orphan_partner_csv) as f:
+        for row in csv.DictReader(f):
+            if "empty" not in (row.get("error") or "").lower():
+                continue
+            name = row["pdb_name"]
+            for suffix, other in partner.items():
+                if name.endswith(suffix):
+                    out.add(name[: -len(suffix)] + other)
+    return out
+
+
+def _load_wire_cc_sizes(paths):
+    """Load alpha-complex component sizes with wire edges counted as links."""
+    if not paths.wire_cc_csv or not os.path.exists(paths.wire_cc_csv):
+        return {}
+    with open(paths.wire_cc_csv) as f:
+        return {r["pdb_name"]: r["algo2_wire_cc_sizes"] for r in csv.DictReader(f)}
+
+
 def _iter_per_protein_rows(paths):
     """Yield per-protein rows, filtered to paths.include_categories when
     classify_csv is set. Adds a `category` field to each row."""
     cat_map = _load_category_map(paths)
     atom_keep = _load_atom_keep(paths)
-    filtering = bool(cat_map) or atom_keep is not None
+    orphans = _load_orphan_sides(paths)
+    wire_sizes = _load_wire_cc_sizes(paths)
+    filtering = (
+        bool(cat_map) or atom_keep is not None or paths.min_atoms > 0 or bool(orphans)
+    )
     n_in = n_out = 0
     if filtering:
         skipped = Counter()
     with open(paths.per_protein_csv) as f:
         for row in csv.DictReader(f):
+            if row["pdb_name"] in orphans:
+                n_out += 1
+                skipped["partner_side_empty"] += 1
+                continue
             if atom_keep is not None and row["pdb_name"] not in atom_keep:
                 n_out += 1
                 skipped["disconnected_atom_graph"] += 1
                 continue
+            if paths.min_atoms and row.get("n_atoms", ""):
+                if int(float(row["n_atoms"])) < paths.min_atoms:
+                    n_out += 1
+                    skipped["too_few_atoms"] += 1
+                    continue
             cat = (
                 cat_map.get(row["pdb_name"], "full_atom") if filtering else "full_atom"
             )
+            if row["pdb_name"] in wire_sizes:
+                row["algo2_cc_sizes"] = wire_sizes[row["pdb_name"]]
             row["category"] = cat
             if filtering and cat not in paths.include_categories:
                 n_out += 1
@@ -817,14 +856,20 @@ def plot_sweep(
     include_legend=True,
     include_title=True,
     save_pdf=False,
+    name_suffix="",
 ):
     # When a classify_csv is set, re-aggregate from filtered per-protein rows
     # instead of using the (unfiltered) pre-aggregated summary CSV.
-    use_filtered = bool(paths.classify_csv) and os.path.exists(paths.classify_csv)
+    use_filtered = paths.min_atoms > 0 or any(
+        bool(path) and os.path.exists(path)
+        for path in (paths.classify_csv, paths.atom_csv)
+    )
     if use_filtered:
         thresholds = [0, 1, 2, 3, 4, 5, 6] + list(range(8, 32, 2))
         agg = {m: {t: {"pass": 0, "fail": 0} for t in thresholds} for m in METHODS}
+        kept_names = set()
         for row in _iter_per_protein_rows(paths):
+            kept_names.add(row["pdb_name"])
             for m in METHODS:
                 s = row.get(f"{m}_status", "")
                 if not s.startswith("ok"):
@@ -862,6 +907,7 @@ def plot_sweep(
                 r[f"{m}_fail"] = agg[m][t]["fail"]
             rows.append(r)
     else:
+        kept_names = None
         rows = []
         with open(paths.sweep_csv) as f:
             for r in csv.DictReader(f):
@@ -887,6 +933,32 @@ def plot_sweep(
             ms=5,
         )
 
+    wire_csv = os.path.join(paths.out_dir, "cc_threshold_sweep_wire_split_chains.csv")
+    wire_rate = None
+    if os.path.exists(wire_csv):
+        with open(wire_csv) as f:
+            split_chains = [
+                r for r in csv.DictReader(f)
+                if kept_names is None or r["pdb_name"] in kept_names
+            ]
+        algo2_total = [int(r["algo2_pass"]) + int(r["algo2_fail"]) for r in rows]
+        wire_rate = [
+            (n - sum(
+                not evaluate_at_threshold(c["wired_sizes"], t, int(c["n_faces"]))[0]
+                for c in split_chains
+            )) / n
+            for t, n in zip(thresholds, algo2_total)
+        ]
+        ax.plot(
+            thresholds,
+            wire_rate,
+            marker="s",
+            color=_color_for("algo2"),
+            linestyle="--",
+            lw=1.8,
+            ms=5,
+        )
+
     if include_legend:
         legend_handles = [
             plt.Line2D(
@@ -901,6 +973,20 @@ def plot_sweep(
             )
             for m in ORDERED_METHODS
         ]
+        if wire_rate is not None:
+            legend_handles.insert(
+                1,
+                plt.Line2D(
+                    [],
+                    [],
+                    color=_color_for("algo2"),
+                    marker="s",
+                    linestyle="--",
+                    lw=2.0,
+                    markersize=6,
+                    label="Alpha Complex + linking wires",
+                ),
+            )
         ax.legend(
             handles=legend_handles,
             loc="center left",
@@ -930,10 +1016,10 @@ def plot_sweep(
     ax.axhline(0.99, ls=":", color="gray", alpha=0.4)
 
     plt.tight_layout()
-    out = f"{paths.out_dir}/sweep_summary.png"
+    out = f"{paths.out_dir}/sweep_summary{name_suffix}.png"
     plt.savefig(out, dpi=130, bbox_inches="tight")
     if save_pdf:
-        plt.savefig(f"{paths.out_dir}/sweep_summary.pdf", bbox_inches="tight")
+        plt.savefig(f"{paths.out_dir}/sweep_summary{name_suffix}.pdf", bbox_inches="tight")
     plt.close()
     print(f"wrote {out}")
 
@@ -1593,6 +1679,9 @@ def run_plots(
     sweep_y_scale_offset=0.005,
     sweep_y_scale_power=1.35,
     sweep_x_max=5,
+    orphan_partner_csv=None,
+    wire_cc_csv=None,
+    min_atoms=0,
 ):
     """Re-render all plots from existing CSVs in output_dir.
 
@@ -1610,6 +1699,9 @@ def run_plots(
         atom_csv=atom_csv or "",
         classify_csv=classify_csv or "",
         include_categories=tuple(include_categories or ("full_atom",)),
+        orphan_partner_csv=orphan_partner_csv or "",
+        wire_cc_csv=wire_cc_csv or "",
+        min_atoms=min_atoms,
     )
     print("plot inputs:")
     print(f"  per-protein csv: {paths.per_protein_csv}")
@@ -1646,6 +1738,22 @@ def main():
     )
     parser.add_argument("--pdb-dir", default=None)
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument(
+        "--orphan-partner-csv",
+        default=None,
+        help="pdb_atom_components.csv; drop sides whose partner parsed empty.",
+    )
+    parser.add_argument(
+        "--wire-cc-csv",
+        default=None,
+        help="Score the alpha complex with wire edges counted as connections.",
+    )
+    parser.add_argument(
+        "--min-atoms",
+        type=int,
+        default=0,
+        help="Drop structures with fewer atoms; below four nothing bounds a volume.",
+    )
     parser.add_argument("--alpha", type=float, default=0.0)
     parser.add_argument("--max-files", type=int, default=None)
     parser.add_argument(
@@ -1662,13 +1770,6 @@ def main():
         default=120,
         help="Per-method timeout in seconds (default 120). "
         "A timed-out method is marked as error and the next method is tried.",
-    )
-    parser.add_argument(
-        "--edtsurf-surface-mode",
-        type=int,
-        choices=(1, 2, 3),
-        default=2,
-        help="EDTSurf -h mode: 1 outer+inner, 2 outer, 3 inner (default: 2).",
     )
     parser.add_argument(
         "--edtsurf-only",
@@ -1761,6 +1862,9 @@ def main():
             sweep_y_scale_offset=args.sweep_y_scale_offset,
             sweep_y_scale_power=args.sweep_y_scale_power,
             sweep_x_max=args.sweep_x_max,
+            orphan_partner_csv=args.orphan_partner_csv,
+            wire_cc_csv=args.wire_cc_csv,
+            min_atoms=args.min_atoms,
         )
         return
 
@@ -1812,7 +1916,6 @@ def main():
                         args.alpha,
                         surf_dir,
                         args.method_timeout,
-                        args.edtsurf_surface_mode,
                         args.edtsurf_only,
                     )
                 )
@@ -1901,7 +2004,6 @@ def main():
                             alpha_bad,
                             surf_dir,
                             args.method_timeout,
-                            args.edtsurf_surface_mode,
                             args.edtsurf_only,
                         )
                     )
@@ -2001,6 +2103,9 @@ def main():
             sweep_y_scale_offset=args.sweep_y_scale_offset,
             sweep_y_scale_power=args.sweep_y_scale_power,
             sweep_x_max=args.sweep_x_max,
+            orphan_partner_csv=args.orphan_partner_csv,
+            wire_cc_csv=args.wire_cc_csv,
+            min_atoms=args.min_atoms,
         )
 
 

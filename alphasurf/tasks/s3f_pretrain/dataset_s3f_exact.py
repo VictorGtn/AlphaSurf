@@ -55,6 +55,8 @@ class S3FSurfaceData(Data):
     PyG's default Batch only offsets well-known keys (edge_index, etc).
     Custom Long tensors like `res2surf` (indices into surface nodes) need
     an explicit `__inc__` so they get offset by num_nodes during batching.
+    The sparse DiffusionNet operators batch block-diagonally, as in
+    SurfaceObject.
     """
 
     def __inc__(self, key, value, *args, **kwargs):
@@ -65,6 +67,8 @@ class S3FSurfaceData(Data):
     def __cat_dim__(self, key, value, *args, **kwargs):
         if key == "res2surf":
             return 0
+        if key in ("mass", "gradX", "gradY"):
+            return (0, 1)
         return super().__cat_dim__(key, value, *args, **kwargs)
 
 
@@ -131,6 +135,40 @@ def _edge_attr(pos, edge_index):
     return rbf, vec.unsqueeze(-2)
 
 
+def crop_faces(faces, kept_indices, n_points):
+    """Faces whose three vertices are all kept, renumbered into the kept set."""
+    new_index = torch.full((n_points,), -1, dtype=torch.long)
+    new_index[kept_indices] = torch.arange(len(kept_indices))
+    faces = new_index[faces.long()]
+    return faces[(faces >= 0).all(dim=1)]
+
+
+def add_operators(surface, operators):
+    """Attach zero-padded DiffusionNet operators to `surface`."""
+    from alphasurf.tasks.s3f_pretrain.precompute_alpha_s3f import DIFFUSION_K_EIG
+    from alphasurf.utils.torch_utils import sparse_np_to_pyg
+
+    evals = torch.as_tensor(operators["evals"]).float()
+    pad = DIFFUSION_K_EIG - len(evals)
+    surface.evals = torch.nn.functional.pad(evals, (0, pad))
+    surface.evecs = torch.nn.functional.pad(
+        torch.as_tensor(operators["evecs"]).float(), (0, pad)
+    )
+    for key in ("mass", "gradX", "gradY"):
+        surface[key] = sparse_np_to_pyg(operators[key])
+    return surface
+
+
+def surface_operators(cache, surf_pos, surf_normals, kept_indices=None):
+    """Return cached operators, or recompute them on the cropped face subset."""
+    from alphasurf.tasks.s3f_pretrain.precompute_alpha_s3f import mesh_operators
+
+    if kept_indices is None:
+        return cache["operators"]
+    faces = crop_faces(cache["faces"], kept_indices, len(cache["surf_pos"]))
+    return mesh_operators(surf_pos.numpy(), surf_normals.numpy(), faces.numpy())
+
+
 def build_surface_data(surf_pos, surf_normals, surf_feat, res2surf, batch=None):
     """Wrap a point cloud and its features in the Data the encoder expects.
 
@@ -166,6 +204,8 @@ class CATHDatasetS3FExact(Dataset):
       - surface.verts, surface.vnormals, surface.x: (M, *) precomputed feats
       - surface.res2surf: (n_res, 63) fusion-pool indices
       - surface.edge_index, surface.edge_rbf, surface.edge_vec
+      - surface.mass, evals, evecs, gradX, gradY with `operators`, from a
+        cache written by `precompute_alpha_s3f.py --operators`
       - sequence: str
       - masked_positions, mask_types, target_residues, random_aa_indices
     """
@@ -179,6 +219,7 @@ class CATHDatasetS3FExact(Dataset):
         mask_rate: float = 0.15,
         max_length: int = 250,
         seed: int = 0,
+        operators: bool = False,
     ):
         super().__init__()
         if split not in ("train", "val", "test"):
@@ -187,6 +228,7 @@ class CATHDatasetS3FExact(Dataset):
         self.split = split
         self.mask_rate = mask_rate
         self.max_length = max_length
+        self.operators = operators
 
         all_pts = sorted(f for f in os.listdir(precompute_dir) if f.endswith(".pt"))
         self.files = split_like_s3f(all_pts, split, self.SPLIT_RATIOS)
@@ -233,6 +275,7 @@ class CATHDatasetS3FExact(Dataset):
             if full_res2surf.ndim == 2:
                 full_res2surf = full_res2surf.view(n_res, 3, -1)
 
+        kept_indices = None
         if self.max_length is not None and n_res > self.max_length:
             start = int(worker_rng(self).integers(0, n_res - self.max_length + 1))
             s, e = start, start + self.max_length
@@ -241,11 +284,13 @@ class CATHDatasetS3FExact(Dataset):
             bb_pos = bb_pos[s:e]
             n_res = e - s
 
-            surf_pos, surf_normals, surf_feat, res2surf = self._crop_surface(
-                surf_pos,
-                surf_normals,
-                surf_feat,
-                full_res2surf[s:e],
+            surf_pos, surf_normals, surf_feat, res2surf, kept_indices = (
+                self._crop_surface(
+                    surf_pos,
+                    surf_normals,
+                    surf_feat,
+                    full_res2surf[s:e],
+                )
             )
             n_surf = surf_pos.shape[0]
             if n_surf < 64:
@@ -254,6 +299,13 @@ class CATHDatasetS3FExact(Dataset):
             res2surf = full_res2surf.reshape(n_res, -1)
 
         surface = build_surface_data(surf_pos, surf_normals, surf_feat, res2surf)
+        if self.operators:
+            try:
+                operators = surface_operators(d, surf_pos, surf_normals, kept_indices)
+            except (ValueError, RuntimeError) as e:
+                logger.warning("Operators failed for %s: %s", path, e)
+                return None
+            add_operators(surface, operators)
         item = self._build_sample(
             sequence, ca_pos, self.files[idx].replace(".pt", ""), surface
         )
@@ -272,7 +324,10 @@ class CATHDatasetS3FExact(Dataset):
 
     @staticmethod
     def _crop_surface(surf_pos, surf_normals, surf_feat, crop_res2surf):
-        """Apply S3F's correspondence-based surface crop and reindex it."""
+        """Apply S3F's correspondence-based surface crop and reindex it.
+
+        Also returns the indices of the kept points in the uncropped surface.
+        """
         kept_indices, inverse = torch.unique(
             crop_res2surf.reshape(-1), sorted=True, return_inverse=True
         )
@@ -282,6 +337,7 @@ class CATHDatasetS3FExact(Dataset):
             surf_normals[kept_indices],
             surf_feat[kept_indices],
             remapped,
+            kept_indices,
         )
 
     @staticmethod

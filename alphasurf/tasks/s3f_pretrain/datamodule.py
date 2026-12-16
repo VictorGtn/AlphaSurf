@@ -101,9 +101,21 @@ class S3FPretrainDataModule(pl.LightningDataModule):
         update_model_input_dim(cfg, temp_dataset, gkey="graph", skey="surface")
 
         with open_dict(cfg):
+            # S3FAlphaSurfFeatures replaces the loader's surface features with
+            # S3F's, whose width the S3F surface init config already holds.
+            s3f_surface_inits = [b for b in cfg.encoder.blocks if "surf_geom_dim" in b]
+            s3f_features = any(
+                b.get("_target_", "").endswith("S3FAlphaSurfFeatures")
+                for b in cfg.encoder.blocks
+            )
+            if s3f_surface_inits and not s3f_features:
+                example = next(x for x in temp_dataset if x is not None)
+                for block in s3f_surface_inits:
+                    block.surf_geom_dim = example.surface.x.shape[1]
+
             block0 = cfg.encoder.blocks[0]
             if "g_pre_block" in block0:
-                block0.g_pre_block.dim_in = 31 + ESM_EMBED_DIM
+                block0.g_pre_block.dim_in += ESM_EMBED_DIM
             surface_esm_cfg = getattr(cfg, "surface_esm", None)
             surface_esm_enabled = bool(
                 surface_esm_cfg is not None
@@ -165,6 +177,7 @@ class S3FPretrainDataModule(pl.LightningDataModule):
                 mask_rate=getattr(self.cfg, "mask_rate", 0.15),
                 max_length=getattr(self.cfg, "max_length", 250),
                 seed=seed,
+                operators=bool(getattr(self.cfg.encoder, "operators", False)),
             )
 
         from alphasurf.tasks.s3f_pretrain.dataset import CATHDataset

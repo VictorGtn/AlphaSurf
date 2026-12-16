@@ -54,7 +54,17 @@ def parse_args():
     parser.add_argument("--msms-face-reduction-rate", type=float, default=0.1)
     parser.add_argument(
         "--method",
-        choices=("all", "alpha", "edt03", "edt04", "edt05", "nano04", "nano05", "msms"),
+        choices=(
+            "all",
+            "alpha",
+            "edt03",
+            "edt04",
+            "edt05",
+            "nano04",
+            "nano05",
+            "msms",
+            "ball",
+        ),
         default="all",
     )
     return parser.parse_args()
@@ -80,6 +90,8 @@ def build_methods(args):
     )
     if args.method == "all":
         return methods
+    if args.method == "ball":
+        return [Method("patch_graph", "Ball diffusion")]
 
     method_keys = {
         "alpha": ("alpha_complex", None),
@@ -162,6 +174,10 @@ def summarize(rows, methods):
         surface_mean, surface_std = mean_std_ms(completed, "t_surface_s")
         mesh_mean, mesh_std = mean_std_ms(completed, "t_mesh_s")
         operators_mean, operators_std = mean_std_ms(completed, "t_operators_s")
+        graph_operators_mean, graph_operators_std = mean_std_ms(
+            completed, "t_graph_operators_s"
+        )
+        eigensolve_mean, eigensolve_std = mean_std_ms(completed, "t_eigensolve_s")
         geom_mean, geom_std = mean_std_ms(completed, "t_geom_feats_s")
         normals_mean, normals_std = mean_std_ms(completed, "t_normals_s")
         pipeline_mean, pipeline_std = mean_std_ms(completed, "t_pipeline_s")
@@ -182,6 +198,10 @@ def summarize(rows, methods):
                 "normals_std_ms": normals_std,
                 "operators_mean_ms": operators_mean,
                 "operators_std_ms": operators_std,
+                "graph_operators_mean_ms": graph_operators_mean,
+                "graph_operators_std_ms": graph_operators_std,
+                "eigensolve_mean_ms": eigensolve_mean,
+                "eigensolve_std_ms": eigensolve_std,
                 "geom_mean_ms": geom_mean,
                 "geom_std_ms": geom_std,
                 "pipeline_mean_ms": pipeline_mean,
@@ -390,6 +410,7 @@ def main():
             f"completed={row['completed']}/{row['attempted']}  "
             f"surface={row['surface_mean_ms']:.1f} ms  "
             f"operators={row['operators_mean_ms']:.1f} ms  "
+            f"eigensolve={row['eigensolve_mean_ms']:.1f} ms  "
             f"geom={row['geom_mean_ms']:.1f} ms"
         )
 

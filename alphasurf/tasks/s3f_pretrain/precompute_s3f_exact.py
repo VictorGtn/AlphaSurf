@@ -252,15 +252,23 @@ def compute_curvatures(points, normals, batch=None):
     ).detach()
 
 
-def compute_hks(points, faces=None):
+def hks_eigen_count(n):
+    """S3F's HKS eigenpair count for a surface of n points."""
+    eigs_ratio = HKS_LARGE_EIGS_RATIO if n > HKS_LARGE_SURFACE else HKS_EIGS_RATIO
+    return max(HKS_MIN_EIGS, int(eigs_ratio * n) + 1)
+
+
+def compute_hks(points, faces=None, eigenbasis=None):
     """32-dim HKS via S3F's compute_HKS.
 
     The eigenbasis comes from S3F's compute_eigens (point-cloud Laplacian), or,
     when `faces` is given, from the cotan eigenbasis of `compute_operators`
     (`laplacian_eigenbasis`), with S3F's eigenpair count in both cases.
-    Accepts CPU or GPU tensors; converts internally. The upstream functions
-    assert on degenerate spectra, which would abort a training run, so a
-    failure yields zeros for this protein instead.
+    `eigenbasis`, the (evals, evecs) of a cotan eigendecomposition with at
+    least that many eigenpairs, replaces the second one; its lowest eigenpairs
+    are used. Accepts CPU or GPU tensors; converts internally. The upstream
+    functions assert on degenerate spectra, which would abort a training run,
+    so a failure yields zeros for this protein instead.
     """
     from alphasurf.protein.create_operators import laplacian_eigenbasis
     from alphasurf.tasks.s3f_pretrain.s3f_official.surface import (
@@ -273,14 +281,17 @@ def compute_hks(points, faces=None):
     eigs_ratio = HKS_LARGE_EIGS_RATIO if n > HKS_LARGE_SURFACE else HKS_EIGS_RATIO
 
     try:
-        if faces is None:
+        if eigenbasis is not None:
+            # laplacian_eigenbasis caps the eigenpair count at (n - 1) / 3.
+            k = min(hks_eigen_count(n), (n - 1) // 3)
+            evals, evecs = eigenbasis[0][:k], eigenbasis[1][:, :k]
+        elif faces is None:
             evals, evecs, _ = compute_eigens(
                 n, pts_np, min_n_eigs=HKS_MIN_EIGS, eigs_ratio=eigs_ratio
             )
         else:
-            n_eigs = max(HKS_MIN_EIGS, int(eigs_ratio * n) + 1)
             _, _, evals, evecs = laplacian_eigenbasis(
-                pts_np, np.asarray(faces, dtype=np.int64), k_eig=n_eigs
+                pts_np, np.asarray(faces, dtype=np.int64), k_eig=hks_eigen_count(n)
             )
         hks = compute_HKS(
             evecs,

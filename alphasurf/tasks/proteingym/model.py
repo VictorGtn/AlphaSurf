@@ -25,7 +25,7 @@ class S3FReference:
 
     sequence: str
     bb_pos: torch.Tensor  # (n_res, 3, 3) N/CA/C
-    surface: dict  # full-protein surf_pos, surf_normals, surf_feat, res2surf
+    surface: dict  # full-protein surf_pos, surf_normals, surf_feat, res2surf, [faces, operators]
     b_factor: Optional[torch.Tensor]  # (n_res,) AF2 pLDDT
 
 
@@ -69,6 +69,8 @@ def load_s3f_reference(pdb_path, surface_dir) -> Optional[S3FReference]:
     surface = {
         key: data[key] for key in ("surf_pos", "surf_normals", "surf_feat", "res2surf")
     }
+    # Caches written with --operators also hold the alpha mesh for DiffusionNet.
+    surface.update({key: data[key] for key in ("faces", "operators") if key in data})
 
     b_factor = ProteinLoader._read_residue_b_factors(str(pdb_path))
     if b_factor is not None and len(b_factor) != len(data["sequence"]):

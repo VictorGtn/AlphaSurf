@@ -4,6 +4,9 @@
 benchmark and built from single-connected-component structures. The ids are
 frozen on disk so each figure reports the same systems instead of re-deriving
 an intersection from whichever dumps it happens to read.
+
+Homo/hetero splits use PINDER's metadata `complex_type`, frozen for every
+PINDER test system in `pinder_complex_type.csv`.
 """
 
 from functools import lru_cache
@@ -24,6 +27,16 @@ def common_ids(setting):
     return frozenset(pd.read_csv(ID_DIR / f"common_systems_{setting}.csv")["id"])
 
 
+@lru_cache(maxsize=None)
+def _pinder_homomers():
+    labels = pd.read_csv(ID_DIR / "pinder_complex_type.csv")
+    return dict(zip(labels["id"], labels["complex_type"] == "homomer"))
+
+
+def is_homodimer(system_id):
+    return _pinder_homomers()[system_id]
+
+
 def restrict(values, setting, source=""):
     """Keep the common systems, rejecting a run that does not cover them all."""
     ids = common_ids(setting)
@@ -37,5 +50,12 @@ def restrict(values, setting, source=""):
 
 
 def read_results(path, setting, columns=("system_id", "auroc", "is_homodimer")):
-    """Load one per-system dump, restricted to the common systems."""
-    return restrict(pd.read_csv(path, usecols=list(columns)), setting, path.name)
+    """Load one per-system dump, restricted to the common systems.
+
+    `is_homodimer` comes from PINDER, not from the dump's same-UniProt flag.
+    """
+    dump_columns = [column for column in columns if column != "is_homodimer"]
+    values = restrict(pd.read_csv(path, usecols=dump_columns), setting, path.name)
+    if "is_homodimer" in columns:
+        values = values.assign(is_homodimer=values["system_id"].map(is_homodimer))
+    return values

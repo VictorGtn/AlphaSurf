@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import torch
+from alphasurf.protein.transforms import rotate_normal_feats
 from alphasurf.tasks.misato_binding_site.model import MisatoBindingSiteNet
 from alphasurf.utils.learning_utils import AtomPLModule
 from sklearn.metrics import (
@@ -35,6 +36,11 @@ class MisatoBindingSiteModule(AtomPLModule):
         if len(labels) != len(logits):
             raise RuntimeError(f"Label/node mismatch: {len(labels)} != {len(logits)}")
         return self.criterion(logits, labels), logits, labels
+
+    def training_step(self, batch, batch_idx):
+        if self.hparams.cfg.random_normal_rotation and batch is not None:
+            rotate_normal_feats(batch.surface)
+        return super().training_step(batch, batch_idx)
 
     def get_metrics(self, logits, labels, prefix):
         logits = torch.cat(logits, dim=0)

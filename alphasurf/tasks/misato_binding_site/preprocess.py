@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 # Codes from MISATO's published atoms_type_map / atoms_residue_map.
 CA_ATOM_TYPE = 14  # AMBER CX, used for protein C-alpha atoms
+CARBONYL_C_ATOM_TYPE = 3  # AMBER C: backbone and ASN/GLN side-chain carbonyls
 MISATO_RESIDUES = {
     2: "ALA",
     3: "ARG",

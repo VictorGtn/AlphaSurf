@@ -232,7 +232,9 @@ class S3FGeometryDataset(Dataset):
 
     The surface is built once from the full backbone and carries no side-chain
     information, so masking changes only the sequence, as in S3F. Windows are
-    cut with the same res2surf correspondence crop used in pretraining.
+    cut with the same res2surf correspondence crop used in pretraining. A
+    reference whose cache holds DiffusionNet operators gets them attached, as
+    in pretraining.
     """
 
     def __init__(
@@ -264,7 +266,9 @@ class S3FGeometryDataset(Dataset):
             CATHDatasetS3FExact,
             _edge_attr,
             _radius_edges,
+            add_operators,
             build_surface_data,
+            surface_operators,
         )
 
         positions_key, mutant_indices = self.group_items[index]
@@ -287,6 +291,7 @@ class S3FGeometryDataset(Dataset):
         relative_positions = [position - start for position in positions]
 
         surf = self.reference.surface
+        kept_indices = None
         if start == 0 and end == self.structure_length:
             surf_pos, surf_normals, surf_feat = (
                 surf["surf_pos"],
@@ -295,7 +300,7 @@ class S3FGeometryDataset(Dataset):
             )
             res2surf = surf["res2surf"].reshape(end, -1)
         else:
-            surf_pos, surf_normals, surf_feat, res2surf = (
+            surf_pos, surf_normals, surf_feat, res2surf, kept_indices = (
                 CATHDatasetS3FExact._crop_surface(
                     surf["surf_pos"],
                     surf["surf_normals"],
@@ -315,9 +320,14 @@ class S3FGeometryDataset(Dataset):
             edge_vec=edge_vec,
         )
         sequence = self.reference.sequence[start:end]
+        surface = build_surface_data(surf_pos, surf_normals, surf_feat, res2surf)
+        if "operators" in surf:
+            add_operators(
+                surface, surface_operators(surf, surf_pos, surf_normals, kept_indices)
+            )
         sample = Data(
             graph=graph,
-            surface=build_surface_data(surf_pos, surf_normals, surf_feat, res2surf),
+            surface=surface,
             sequence=sequence,
             masked_positions=torch.tensor(relative_positions, dtype=torch.long),
             structure_positions=torch.tensor(positions, dtype=torch.long),

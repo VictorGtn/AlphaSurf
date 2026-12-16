@@ -10,7 +10,13 @@ import numpy as np
 import pytorch_lightning as pl
 import torch
 from omegaconf import OmegaConf, open_dict
-from sklearn.metrics import average_precision_score, f1_score, roc_auc_score
+from sklearn.metrics import (
+    average_precision_score,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
 
 from alphasurf.tasks.misato_binding_site.datamodule import (
     MisatoBindingSiteDataModule,
@@ -89,7 +95,7 @@ def concatenate_predictions(predictions, system_ids=None):
 
 def guo_batch64_metrics(predictions, threshold, systems_per_batch=64):
     system_ids = list(predictions)
-    weighted_sums = {"f1": 0.0, "auroc": 0.0, "auprc": 0.0}
+    weighted_sums = dict.fromkeys(("f1", "precision", "recall", "auroc", "auprc"), 0.0)
     total_residues = 0
     n_batches = 0
 
@@ -97,12 +103,11 @@ def guo_batch64_metrics(predictions, threshold, systems_per_batch=64):
         batch_system_ids = system_ids[start : start + systems_per_batch]
         labels, probabilities = concatenate_predictions(predictions, batch_system_ids)
         n_residues = len(labels)
+        predicted = (probabilities >= threshold).astype(np.int64)
         metrics = {
-            "f1": f1_score(
-                labels,
-                (probabilities >= threshold).astype(np.int64),
-                zero_division=0,
-            ),
+            "f1": f1_score(labels, predicted, zero_division=0),
+            "precision": precision_score(labels, predicted, zero_division=0),
+            "recall": recall_score(labels, predicted, zero_division=0),
             "auroc": roc_auc_score(labels, probabilities),
             "auprc": average_precision_score(labels, probabilities),
         }
@@ -117,6 +122,8 @@ def guo_batch64_metrics(predictions, threshold, systems_per_batch=64):
         "n_batches": n_batches,
         "validation_threshold": float(threshold),
         "f1": weighted_sums["f1"] / total_residues,
+        "precision": weighted_sums["precision"] / total_residues,
+        "recall": weighted_sums["recall"] / total_residues,
         "auroc": weighted_sums["auroc"] / total_residues,
         "auprc": weighted_sums["auprc"] / total_residues,
     }
@@ -172,7 +179,8 @@ def main(cfg=None):
         results.append(result)
         print(
             f"{checkpoint_path}: threshold={metrics['validation_threshold']:.6f} "
-            f"f1={metrics['f1']:.6f} auroc={metrics['auroc']:.6f} "
+            f"f1={metrics['f1']:.6f} precision={metrics['precision']:.6f} "
+            f"recall={metrics['recall']:.6f} auroc={metrics['auroc']:.6f} "
             f"auprc={metrics['auprc']:.6f}"
         )
 

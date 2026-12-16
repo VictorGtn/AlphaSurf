@@ -2,6 +2,7 @@
 """Benchmark MaSIF-ligand surface preprocessing one protein at a time."""
 
 import argparse
+import contextlib
 import csv
 import math
 import os
@@ -15,8 +16,10 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 
 import numpy as np  # noqa: E402
+import scipy.sparse.linalg  # noqa: E402
 import torch  # noqa: E402
 
+from alphasurf.protein import surfaces  # noqa: E402
 from alphasurf.protein.create_operators import compute_operators, vertex_normals  # noqa: E402
 from alphasurf.protein.create_surface import (  # noqa: E402
     mesh_simplification,
@@ -26,6 +29,7 @@ from alphasurf.protein.create_surface import (  # noqa: E402
     pdb_to_surf_with_min,
 )
 from alphasurf.protein.graphs import parse_pdb_path  # noqa: E402
+from alphasurf.protein.patch_operators import extract_patch_graph  # noqa: E402
 from alphasurf.protein.surfaces import SurfaceObject  # noqa: E402
 
 
@@ -52,6 +56,7 @@ METHODS = (
     Method("nanoshaper_default", "NanoShaper", 2.0, engine="nanoshaper"),
     Method("msms_full", "MSMS (full)", face_reduction_rate=1.0, engine="msms"),
     Method("dmasif", "dMaSIF"),
+    Method("patch_graph", "ball diffusion"),
 )
 
 
@@ -131,6 +136,26 @@ def generate_mesh(method, pdb_path, arrays, alpha_value):
     raise ValueError(f"Unsupported mesh method: {method.name}")
 
 
+@contextlib.contextmanager
+def accumulate_time(module, name, row, field):
+    """Add the time spent in ``module.name`` during the block to ``row[field]``."""
+    function = getattr(module, name)
+    row[field] = 0.0
+
+    def timed(*args, **kwargs):
+        start = time.perf_counter()
+        try:
+            return function(*args, **kwargs)
+        finally:
+            row[field] += time.perf_counter() - start
+
+    setattr(module, name, timed)
+    try:
+        yield
+    finally:
+        setattr(module, name, function)
+
+
 def generate_dmasif(arrays, device):
     from alphasurf.network_utils.misc_arch.dmasif_utils.geometry_processing import (
         atoms_to_points_normals,
@@ -170,6 +195,8 @@ def empty_row(pdb_path, method):
         "t_normals_s": math.nan,
         "t_operators_s": math.nan,
         "t_operators_full_s": math.nan,
+        "t_eigensolve_s": math.nan,
+        "t_graph_operators_s": math.nan,
         "t_geom_feats_s": math.nan,
         "t_pipeline_s": math.nan,
     }
@@ -189,6 +216,39 @@ def benchmark_one(pdb_path, method, args, device, sample_index):
             synchronize(device)
             row["t_surface_s"] = time.perf_counter() - start
             row["n_vertices"] = len(points)
+            row["status"] = "success"
+            row["t_pipeline_s"] = time.perf_counter() - total_start
+            return row
+
+        if method.name == "patch_graph":
+            start = time.perf_counter()
+            patch_graph = extract_patch_graph(
+                arrays[5],
+                arrays[7],
+                alpha=args.alpha_value,
+                probe_radius=1.4,
+                split_borders=True,
+            )
+            row["t_surface_s"] = time.perf_counter() - start
+            row["n_vertices"] = patch_graph.num_patches
+            if not args.skip_pipeline:
+                start = time.perf_counter()
+                with (
+                    accumulate_time(
+                        scipy.sparse.linalg, "eigsh", row, "t_eigensolve_s"
+                    ),
+                    accumulate_time(
+                        surfaces, "build_patch_operators", row, "t_operators_s"
+                    ),
+                ):
+                    SurfaceObject.from_patch_graph(patch_graph, k_eig=128)
+                row["t_operators_full_s"] = row["t_operators_s"]
+                row["t_graph_operators_s"] = (
+                    row["t_operators_s"] - row["t_eigensolve_s"]
+                )
+                row["t_geom_feats_s"] = (
+                    time.perf_counter() - start - row["t_operators_s"]
+                )
             row["status"] = "success"
             row["t_pipeline_s"] = time.perf_counter() - total_start
             return row
@@ -220,11 +280,15 @@ def benchmark_one(pdb_path, method, args, device, sample_index):
             normals = vertex_normals(verts, faces, use_igl=False)
             row["t_normals_s"] = time.perf_counter() - start
             start = time.perf_counter()
-            _, mass, L, evals, evecs, gradX, gradY = compute_operators(
-                verts, faces, normals=normals
-            )
+            with accumulate_time(scipy.sparse.linalg, "eigsh", row, "t_eigensolve_s"):
+                _, mass, L, evals, evecs, gradX, gradY = compute_operators(
+                    verts, faces, normals=normals
+                )
             row["t_operators_s"] = time.perf_counter() - start
             row["t_operators_full_s"] = row["t_normals_s"] + row["t_operators_s"]
+            row["t_graph_operators_s"] = (
+                row["t_mesh_s"] + row["t_operators_full_s"] - row["t_eigensolve_s"]
+            )
 
             surface = SurfaceObject(
                 verts=verts,
@@ -352,6 +416,8 @@ def write_outputs(rows, output_dir):
                 "mean_normals_ms": mean_ms(completed, "t_normals_s"),
                 "mean_operators_ms": mean_ms(completed, "t_operators_s"),
                 "mean_operators_full_ms": mean_ms(completed, "t_operators_full_s"),
+                "mean_graph_operators_ms": mean_ms(completed, "t_graph_operators_s"),
+                "mean_eigensolve_ms": mean_ms(completed, "t_eigensolve_s"),
                 "mean_geom_feats_ms": mean_ms(completed, "t_geom_feats_s"),
                 "mean_pipeline_ms": mean_ms(completed, "t_pipeline_s"),
                 "mean_vertices": mean_value(completed, "n_vertices"),

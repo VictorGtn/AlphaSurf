@@ -142,14 +142,15 @@ class S3FPretrainNet(nn.Module):
         self.encoder = ProteinEncoder(cfg_encoder)
         self.encoder_name = getattr(cfg_encoder, "name", "")
         self.is_s3f_exact = "s3f_exact" in self.encoder_name
+        self.is_s3f = self.encoder_name.startswith("s3f")
         self.encoded_dim = (
-            S3F_EXACT_OUTPUT_DIM if self.is_s3f_exact else cfg_head.encoded_dims
+            S3F_EXACT_OUTPUT_DIM if self.is_s3f else cfg_head.encoded_dims
         )
         self.head_dropout = cfg_head.dropout
         surface_esm_enabled = bool(
             cfg_surface_esm is not None
             and getattr(cfg_surface_esm, "enabled", False)
-            and not self.is_s3f_exact
+            and not self.is_s3f
         )
         self.surface_esm_injector = None
         if surface_esm_enabled:
@@ -233,7 +234,7 @@ class S3FPretrainNet(nn.Module):
             sequences, per_protein, device, graph.x.dtype
         )
 
-        if "s3f_exact" in self.encoder_name:
+        if self.is_s3f:
             graph.x = esm_emb
         else:
             x = torch.cat([graph.x, esm_emb], dim=-1)

@@ -65,11 +65,15 @@ class MisatoBindingSiteDataModule(pl.LightningDataModule):
         if for_probe:
             ids = ids[:50]
         noise_sigma = 0.0
+        joint_noise_sigma = 0.0
+        surface_from_first_frame = False
         frame_mode = getattr(self.cfg, "eval_frame_mode", "first")
         frame_index = getattr(self.cfg, "eval_frame_index", 0)
         frame_fraction = getattr(self.cfg, "eval_frame_fraction", 0.5)
         if split == "train":
             noise_sigma = float(getattr(self.cfg, "noise_sigma", 0.0))
+            joint_noise_sigma = float(getattr(self.cfg, "joint_noise_sigma", 0.0))
+            surface_from_first_frame = bool(getattr(self.cfg, "surface_from_first_frame", False))
             frame_mode = getattr(self.cfg, "train_frame_mode", "random")
             frame_index = getattr(
                 self.cfg,
@@ -91,6 +95,8 @@ class MisatoBindingSiteDataModule(pl.LightningDataModule):
             frame_index=frame_index,
             frame_fraction=frame_fraction,
             noise_sigma=noise_sigma,
+            joint_noise_sigma=joint_noise_sigma,
+            surface_from_first_frame=surface_from_first_frame,
         )
 
     @staticmethod

@@ -107,6 +107,9 @@ cfg_surface:
     data_name: surfaces
     feat_keys: "all"
     oh_keys: "all"
+    # Build the surface from N/CA/C atoms only, with the radii of the s3f_exact
+    # alpha surfaces. The mesh then carries no side-chain information anywhere.
+    backbone_surface: false
 
 cfg_graph:
     use_graphs: true
@@ -116,6 +119,8 @@ cfg_graph:
     oh_keys: "all"
     esm_dir: null
     use_esm: false
+    # Append ProNet's side-chain torsions (sin/cos of chi1-chi4, 8 columns) to the node features.
+    use_side_chain_embs: false
 
 cfg_head:
     encoded_dims: ${model_hdim}
