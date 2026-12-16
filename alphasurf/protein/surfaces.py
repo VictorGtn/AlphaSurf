@@ -14,7 +14,6 @@ if __name__ == "__main__":
 
 import alphasurf.utils.torch_utils as diff_utils
 from alphasurf.protein.features import Features, FeaturesHolder
-from alphasurf.protein.patch_cells import patch_cell_complex
 from alphasurf.protein.patch_operators import build_patch_operators, induced_patch_subgraph
 from alphasurf.utils.python_utils import makedirs_path
 
@@ -315,10 +314,16 @@ class SurfaceObject(Data, FeaturesHolder):
         tufting=False,
         wire_edges=None,
         wire_widths=None,
+        wire_mode="triangles",
+        wire_triangle_height="rho",
         skip_operators=False,
         mesh_edges=False,
     ):
-        from alphasurf.protein.create_operators import compute_operators, vertex_normals
+        from alphasurf.protein.create_operators import (
+            compute_operators,
+            vertex_normals,
+            wire_triangles,
+        )
         from alphasurf.protein.create_surface import (
             filter_components_with_wire,
             mesh_simplification,
@@ -359,12 +364,26 @@ class SurfaceObject(Data, FeaturesHolder):
                 drop_ratio = 0.0
                 drop_ratio_vertex = (n_before - len(verts)) / max(n_before, 1)
 
-        # Vertices carried only by a wire have no incident triangle, so neither
-        # their normal nor their curvature is defined.
-        wire_mask = None
-        if wire_edges is not None:
-            wire_mask = np.ones(len(verts), dtype=bool)
-            wire_mask[np.unique(faces)] = False
+        if wire_edges is not None and len(wire_edges) > 0 and wire_mode == "triangles":
+            verts, faces = wire_triangles(
+                verts,
+                faces,
+                wire_edges,
+                wire_widths=wire_widths,
+                height=wire_triangle_height,
+            )
+            wire_edges_ops = None
+            wire_widths_ops = None
+            wire_mask = None
+        else:
+            wire_edges_ops = wire_edges
+            wire_widths_ops = wire_widths
+            # Vertices carried only by a wire have no incident triangle, so neither
+            # their normal nor their curvature is defined.
+            wire_mask = None
+            if wire_edges_ops is not None:
+                wire_mask = np.ones(len(verts), dtype=bool)
+                wire_mask[np.unique(faces)] = False
 
         vnormals = vertex_normals(
             verts, faces, use_igl=use_igl_normals, name=f" {obj_name}",
@@ -380,8 +399,8 @@ class SurfaceObject(Data, FeaturesHolder):
                     faces,
                     normals=vnormals,
                     use_fem_decomp=use_fem_decomp,
-                    wire_edges=wire_edges,
-                    wire_widths=wire_widths,
+                    wire_edges=wire_edges_ops,
+                    wire_widths=wire_widths_ops,
                 )
 
         poisson_kwargs = {}
@@ -415,7 +434,7 @@ class SurfaceObject(Data, FeaturesHolder):
         surface.drop_ratio_vertex = drop_ratio_vertex
         surface.wire_mask = wire_mask
         if mesh_edges:
-            surface.edge_index = triangulation_edges(faces, wire_edges)
+            surface.edge_index = triangulation_edges(faces, wire_edges_ops)
         return surface
 
     @classmethod
@@ -424,7 +443,6 @@ class SurfaceObject(Data, FeaturesHolder):
         patch_graph,
         k_eig=128,
         min_area=0.0,
-        cells=False,
         use_shape_feats=True,
         mesh_edges=False,
     ):
@@ -432,19 +450,12 @@ class SurfaceObject(Data, FeaturesHolder):
 
         Patches smaller than ``min_area`` are Kron-reduced out of the operators and
         dropped. The geometry features are stored as ``geom_feats`` and each node's
-        parent atom in ``vert_atom_ids``; features are left unexpanded. ``cells``
-        attaches the arcs and corners of ``patch_cell_complex``. Set
+        parent atom in ``vert_atom_ids``; features are left unexpanded. Set
         ``use_shape_feats=False`` to omit the four per-patch shape descriptors
         and keep only HKS and normals. ``mesh_edges`` stores the patch adjacency,
         both directions, as ``edge_index`` for `SurfaceGVPBlock`.
         """
         operators = build_patch_operators(patch_graph, k_eig=k_eig, min_area=min_area)
-        if cells:
-            if patch_graph.cells is None:
-                raise ValueError("cells need a patch graph exported with its arcs")
-            if operators.kept_patches.size < patch_graph.num_patches:
-                raise ValueError("cells need min_area=0, which keeps every patch")
-            cell_complex = patch_cell_complex(patch_graph)
         fields = operators.diffusionnet_fields()
         n_patches = patch_graph.num_patches
 
@@ -562,9 +573,6 @@ class SurfaceObject(Data, FeaturesHolder):
         surface.shared_arc_length = torch.from_numpy(
             patch_graph.shared_arc_length.astype(np.float32)
         )
-        if cells:
-            for key, value in cell_complex.items():
-                setattr(surface, key, torch.from_numpy(value))
         return surface
 
     @classmethod
@@ -616,16 +624,6 @@ class SurfaceObject(Data, FeaturesHolder):
             return (0, 1)
         else:
             return Data.__cat_dim__(None, key, value, *args, **kwargs)
-
-    def __inc__(self, key, value, *args, **kwargs):
-        # Arc and corner indices count cells, not patches.
-        if key == "arc_corner_index":
-            return torch.tensor([[len(self.arc_attr)], [len(self.corner_attr)]])
-        if key == "arc_pair_index":
-            return len(self.arc_attr)
-        if key == "arc_pair_corner":
-            return len(self.corner_attr)
-        return super().__inc__(key, value, *args, **kwargs)
 
 
 class SurfaceBatch(Batch):

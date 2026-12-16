@@ -27,6 +27,41 @@ Samples whose alpha vertex is duplicated by tufting are dropped, so every kept
 sample sits on the same vertex of the tufted and untufted alpha meshes, and
 their kernels differ only through the paths heat takes between samples.
 
+alpha_wire is the tufted alpha complex with its wires (the SINGULAR edges)
+built as training builds it: neck widths, filter_components_with_wire, and the
+cotan operators plus wire_laplacian_block. alpha_wire_nointernal drops the
+internal wires, whose two ends lie on triangles of one component, and keeps
+the linking and dangling ones. alpha_wire_necks keeps the wires training keeps
+with cfg_surface.wire_necks: the linking wires and the chains of wires through
+lone atoms that join two components (wire_joins_components). Their largest
+component counts wires as links.
+
+alpha_wire_tri@<h> is alpha_wire with each wire turned into a triangle instead
+of the wire block, and alpha_wire_nointernal_tri@<h> and alpha_wire_necks_tri@<h>
+the same on alpha_wire_nointernal and alpha_wire_necks: its apex sits h angstrom
+(or, for 2w, twice the wire's neck width 2 pi rho, and for rho, the neck radius rho)
+over the wire's midpoint along a direction orthogonal to the wire, and
+plain cotan operators run on the result. Once the apex is eliminated, the
+triangle couples the wire's ends like a strip of width h / 2, so 2w matches the
+wire block. Samples never map to the apexes.
+
+patch_graph is the spherical patch graph of the SAS (probe 1.4) with the
+operators training uses (patch_operators.build_patch_operators): one node per
+exposed patch, stiffness arc length over centre distance, mass patch area. Its
+largest connected component is analysed. A sample goes to the nearest atom
+centre, as on the alpha meshes, then to that atom's patch whose centre point
+is nearest.
+
+msms_ses and msms_sas are MSMS surfaces with fixed settings, the SES (atom radii,
+MSMS's default probe) and the SAS-like surface (radii + 1.4 A, probe 0.1), so a
+run against one reference (msms_full, set by --msms-radius-offset and
+--msms-probe) can compare the other to it on the same samples.
+
+With sampled support and alpha_wire among the meshes, every pair is also scored
+separately near the wires and away from them: a sample is near when it lies
+within NEAR_WIRE_RADIUS of an end of an alpha_wire wire, and a kernel pair is
+near when either of its samples is (columns suffixed _near and _far).
+
 Outputs:
   <output_dir>/per_protein/<name>__<a>_vs_<b>.npz  - per-atom HKS per protein
   <output_dir>/spectral_comparison.csv             - one row per protein/pair
@@ -64,18 +99,33 @@ sys.path.insert(
 )
 sys.path.append(os.path.join(project_root, "cgal_alpha_bindings", "build"))
 
+from alphasurf.protein.create_operators import wire_laplacian_block  # noqa: E402
 from alphasurf.protein.create_surface import (  # noqa: E402
+    filter_components_with_wire,
     mesh_simplification,
     pdb_to_alpha_complex,
+    pdb_to_alpha_complex_wire,
     pdb_to_edtsurf,
     pdb_to_nanoshaper,
     pdb_to_surf,
+    wire_joins_components,
 )
 from alphasurf.protein.graphs import parse_pdb_path  # noqa: E402
+from alphasurf.protein.patch_operators import (  # noqa: E402
+    build_patch_operators,
+    extract_patch_graph,
+    induced_patch_subgraph,
+)
 
-# A grid kind may carry its grid scale, e.g. edtsurf@0.3; bare names use --grid-scale.
 GRID_KINDS = ("nanoshaper", "edtsurf")
-MESH_KINDS = ("alpha", "alpha_tuft", "msms_full", "msms_dec") + GRID_KINDS
+WIRE_TRI_KINDS = {"alpha_wire_tri": "alpha_wire", "alpha_wire_nointernal_tri": "alpha_wire_nointernal",
+                  "alpha_wire_necks_tri": "alpha_wire_necks"}
+WIRE_KINDS = ("alpha_wire", "alpha_wire_nointernal", "alpha_wire_necks")
+MSMS_VARIANTS = {"msms_ses": (0.0, None), "msms_sas": (1.4, 0.1)}
+PATCH_KIND = "patch_graph"
+PATCH_PROBE_RADIUS = 1.4
+MESH_KINDS = (("alpha", "alpha_tuft", "msms_full", "msms_dec") + tuple(MSMS_VARIANTS) + WIRE_KINDS + GRID_KINDS
+              + (PATCH_KIND,))
 DEFAULT_PAIRS = ("alpha:msms_dec", "alpha_tuft:msms_dec", "msms_full:msms_dec")
 DEFAULT_TIMES = (1, 2, 3, 5, 10, 20)
 GEODESIC_WINDOWS = (("0-10", 0, 10), ("0-15", 0, 15), ("5-15", 5, 15), ("10-50", 10, 50), ("10-20", 10, 20),
@@ -86,6 +136,8 @@ MIN_WINDOW_PAIRS = 30
 # Window of the per-source Spearman, and the targets a source needs in it.
 SOURCE_WINDOW = "10-50"
 MIN_SOURCE_TARGETS = 10
+NEAR_WIRE_RADIUS = 5.0
+MIN_NEAR_SAMPLES = 16
 # Unbiased against exact edge-flip geodesics on MSMS meshes; the default 1.0 overestimates by ~2%.
 GEODESIC_T_COEF = 0.5
 
@@ -127,6 +179,46 @@ def largest_component(verts, faces):
     reindex[keep] = np.arange(int(keep.sum()))
     faces = faces[keep[faces].all(axis=1)]
     return verts[keep], reindex[faces].astype(np.int32), n_components
+
+
+def largest_wire_component(verts, faces, wire_edges, wire_widths):
+    """Largest vertex-connected component, counting wires as links; the wires and their widths follow."""
+    n_verts = len(verts)
+    tri_edges = np.vstack([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    edges = np.vstack([tri_edges, wire_edges])
+    adjacency = scipy.sparse.coo_matrix(
+        (np.ones(len(edges)), (edges[:, 0], edges[:, 1])), shape=(n_verts, n_verts)
+    )
+    n_components, labels = scipy.sparse.csgraph.connected_components(adjacency, directed=False)
+    if n_components == 1:
+        return verts, faces, wire_edges, wire_widths, n_components
+    keep = labels == np.bincount(labels).argmax()
+    reindex = np.full(n_verts, -1, dtype=np.int64)
+    reindex[keep] = np.arange(int(keep.sum()))
+    faces = faces[keep[faces].all(axis=1)]
+    kept_wires = keep[wire_edges].all(axis=1)
+    return (verts[keep], reindex[faces].astype(np.int32), reindex[wire_edges[kept_wires]],
+            wire_widths[kept_wires], n_components)
+
+
+def largest_patch_component(graph):
+    """Largest connected component of a patch graph, and the number of components."""
+    n = graph.num_patches
+    adjacency = scipy.sparse.coo_matrix(
+        (np.ones(graph.num_edges), (graph.edge_index[0], graph.edge_index[1])), shape=(n, n)
+    )
+    n_components, labels = scipy.sparse.csgraph.connected_components(adjacency, directed=False)
+    if n_components == 1:
+        return graph, n_components
+    return induced_patch_subgraph(graph, labels == np.bincount(labels).argmax()), n_components
+
+
+def internal_wires(n_verts, faces, wire_edges):
+    """Wires whose two ends lie on triangles of the same component."""
+    on_face = np.zeros(n_verts, dtype=bool)
+    on_face[faces.ravel()] = True
+    linking = wire_joins_components(n_verts, faces, wire_edges, follow_chains=False)
+    return on_face[wire_edges].all(axis=1) & ~linking
 
 
 def total_area(verts, faces):
@@ -177,6 +269,25 @@ def atom_representatives(verts, atom_idx, atom_pos):
     return dict(zip(atom_idx[order][first].tolist(), order[first].tolist()))
 
 
+def wire_triangles(mesh, height="rho"):
+    from alphasurf.protein.create_operators import wire_triangles as _wire_triangles
+
+    verts, faces, wires, widths = mesh["verts"], mesh["faces"], mesh["wire_edges"], mesh["wire_widths"]
+    tri_verts, tri_faces = _wire_triangles(verts, faces, wires, wire_widths=widths, height=height)
+    n_added = len(tri_verts) - len(verts)
+    kept_src = tri_faces[len(faces) :, 0] if n_added > 0 else np.empty(0, dtype=np.int64)
+    return dict(
+        mesh,
+        verts=tri_verts,
+        faces=tri_faces.astype(np.int32),
+        atom_idx=np.concatenate([mesh["atom_idx"], mesh["atom_idx"][kept_src]]),
+        raw_area=total_area(tri_verts, tri_faces),
+        wire_edges=None,
+        wire_widths=None,
+        n_surface_verts=len(verts),
+    )
+
+
 def farthest_point_sampling(verts, n, seed):
     """Indices of n vertices spread evenly over the mesh, by greedy farthest-point sampling."""
     n = min(n, len(verts))
@@ -189,6 +300,17 @@ def farthest_point_sampling(verts, n, seed):
     return picked
 
 
+def own_patch(mesh, pos, nearest):
+    """Move each sample from its nearest patch vertex, an atom centre, to the patch of that atom nearest to it."""
+    atom_idx = mesh["atom_idx"]
+    centers = mesh["patch_graph"].patch_center
+    picked = np.empty(len(pos), dtype=np.int64)
+    for s, patch in enumerate(nearest):
+        own = np.flatnonzero(atom_idx == atom_idx[patch])
+        picked[s] = own[np.argmin(np.linalg.norm(centers[own] - pos[s], axis=1))]
+    return picked
+
+
 def sample_points(meshes, n, seed):
     """Sample full-MSMS vertices and map each to the nearest vertex of every mesh.
 
@@ -197,7 +319,11 @@ def sample_points(meshes, n, seed):
     """
     full = np.asarray(meshes["msms_full"]["verts"], dtype=float)
     pos = full[farthest_point_sampling(full, n, seed)]
-    mapped = {kind: cKDTree(np.asarray(m["verts"], dtype=float)).query(pos)[1] for kind, m in meshes.items()}
+    # Wire triangle apexes are appended after the surface vertices and are never sampled.
+    mapped = {kind: cKDTree(np.asarray(m["verts"][: m.get("n_surface_verts")], dtype=float)).query(pos)[1]
+              for kind, m in meshes.items()}
+    if PATCH_KIND in meshes:
+        mapped[PATCH_KIND] = own_patch(meshes[PATCH_KIND], pos, mapped[PATCH_KIND])
     keep = np.ones(len(pos), dtype=bool)
     n_tufted = 0
     if "alpha" in meshes and "alpha_tuft" in meshes:
@@ -240,7 +366,8 @@ def needed_kinds(pairs):
 def known_kind(kind):
     tool, sep, scale = kind.partition("@")
     if sep:
-        return tool in GRID_KINDS and scale.replace(".", "", 1).isdigit()
+        numeric = scale.replace(".", "", 1).isdigit()
+        return (tool in GRID_KINDS and numeric) or (tool in WIRE_TRI_KINDS and (numeric or scale in ("2w", "rho")))
     return kind in MESH_KINDS
 
 
@@ -248,6 +375,8 @@ def build_mesh_set(pdb_path, args):
     wanted = needed_kinds(args.pairs)
     if args.support == "sampled":
         wanted.add("msms_full")
+    tri_kinds = sorted(k for k in wanted if k.partition("@")[0] in WIRE_TRI_KINDS)
+    wanted.update(WIRE_TRI_KINDS[k.partition("@")[0]] for k in tri_kinds)
     parsed = parse_pdb_path(pdb_path, use_pqr=False)
     atom_pos = np.asarray(parsed[5], dtype=np.float32)
     atom_radius = np.asarray(parsed[7], dtype=np.float32)
@@ -264,8 +393,13 @@ def build_mesh_set(pdb_path, args):
 
     meshes = {}
 
-    def store(kind, verts, faces, ref_points, ref_atom_idx):
-        verts, faces, n_components = largest_component(verts, faces)
+    def store(kind, verts, faces, ref_points, ref_atom_idx, wire_edges=None, wire_widths=None):
+        if wire_edges is None:
+            verts, faces, n_components = largest_component(verts, faces)
+        else:
+            verts, faces, wire_edges, wire_widths, n_components = largest_wire_component(
+                verts, faces, wire_edges, wire_widths
+            )
         atom_idx, remap = assign_atom_index(verts, ref_points, ref_atom_idx)
         meshes[kind] = dict(
             verts=verts,
@@ -274,6 +408,8 @@ def build_mesh_set(pdb_path, args):
             remap=remap,
             n_components=n_components,
             raw_area=total_area(verts, faces),
+            wire_edges=wire_edges,
+            wire_widths=wire_widths,
         )
 
     if {"alpha", "alpha_tuft"} & wanted:
@@ -296,15 +432,47 @@ def build_mesh_set(pdb_path, args):
             )
             store(kind, verts, faces, atom_pos, np.arange(len(atom_pos)))
 
-    if {"msms_full", "msms_dec"} & wanted:
-        raw_v, raw_f, raw_idx = pdb_to_surf(
+    if set(WIRE_KINDS) & wanted:
+        wire_v, wire_f, wire_e, wire_w = pdb_to_alpha_complex_wire(
             pdb_path,
-            density=args.msms_density,
+            alpha_value=args.alpha_value,
             atom_pos=atom_pos,
-            atom_radius=atom_radius + args.msms_radius_offset,
-            keep_atom_idx=True,
-            probe_radius=args.msms_probe,
+            atom_radius=atom_radius,
         )
+        wire_f = np.asarray(wire_f, dtype=np.int64).reshape(-1, 3)
+        wire_e = np.asarray(wire_e, dtype=np.int64).reshape(-1, 2)
+        wire_w = np.asarray(wire_w, dtype=np.float64)
+        for kind in WIRE_KINDS:
+            if kind not in wanted:
+                continue
+            keep = slice(None)
+            if kind == "alpha_wire_nointernal":
+                keep = ~internal_wires(len(wire_v), wire_f, wire_e)
+            elif kind == "alpha_wire_necks":
+                keep = wire_joins_components(len(wire_v), wire_f, wire_e)
+            verts, faces, edges, widths, _ = filter_components_with_wire(wire_v, wire_f, wire_e[keep], wire_w[keep])
+            store(kind, np.asarray(verts, dtype=float), faces, atom_pos, np.arange(len(atom_pos)), edges, widths)
+        for kind in tri_kinds:
+            tool, _, height = kind.partition("@")
+            meshes[kind] = wire_triangles(meshes[WIRE_TRI_KINDS[tool]], height)
+
+    if {"msms_full", "msms_dec"} & wanted:
+        if args.reference_engine == "edtsurf":
+            raw_v, raw_f = pdb_to_edtsurf(pdb_path, grid_scale=args.reference_grid_scale, surface_type=2)
+            raw_v = np.asarray(raw_v, dtype=float)
+            sas_radius = atom_radius + 1.4
+            dist, idx = cKDTree(atom_pos).query(raw_v, k=min(16, len(atom_pos)))
+            raw_idx = idx[np.arange(len(raw_v)), (dist - sas_radius[idx]).argmin(axis=1)]
+        else:
+            raw_v, raw_f, raw_idx = pdb_to_surf(
+                pdb_path,
+                density=args.msms_density,
+                atom_pos=atom_pos,
+                atom_radius=atom_radius + args.msms_radius_offset,
+                keep_atom_idx=True,
+                probe_radius=args.msms_probe,
+                all_components=args.msms_all_components,
+            )
         for kind, rate in (("msms_full", 1.0), ("msms_dec", args.msms_reduction)):
             if kind not in wanted:
                 continue
@@ -312,11 +480,33 @@ def build_mesh_set(pdb_path, args):
                 verts=raw_v,
                 faces=raw_f,
                 face_reduction_rate=rate,
-                surface_method="msms",
+                surface_method=args.reference_engine,
                 tufting=False,
                 **simplify_kwargs,
             )
             store(kind, verts, faces, raw_v, raw_idx)
+
+    for kind, (radius_offset, probe) in MSMS_VARIANTS.items():
+        if kind not in wanted:
+            continue
+        raw_v, raw_f, raw_idx = pdb_to_surf(
+            pdb_path,
+            density=args.msms_density,
+            atom_pos=atom_pos,
+            atom_radius=atom_radius + radius_offset,
+            keep_atom_idx=True,
+            probe_radius=probe,
+            all_components=args.msms_all_components,
+        )
+        verts, faces, _, _ = mesh_simplification(
+            verts=raw_v,
+            faces=raw_f,
+            face_reduction_rate=1.0,
+            surface_method="msms",
+            tufting=False,
+            **simplify_kwargs,
+        )
+        store(kind, verts, faces, raw_v, raw_idx)
 
     radius = atom_radius + args.msms_radius_offset
     for kind in sorted(wanted):
@@ -325,7 +515,7 @@ def build_mesh_set(pdb_path, args):
             continue
         scale = float(scale) if scale else args.grid_scale
         if tool == "edtsurf":
-            raw_v, raw_f = pdb_to_edtsurf(pdb_path, grid_scale=scale, surface_mode=2)
+            raw_v, raw_f = pdb_to_edtsurf(pdb_path, grid_scale=scale)
         else:
             raw_v, raw_f = pdb_to_nanoshaper(pdb_path, probe_radius=args.msms_probe or 1.4,
                                              grid_scale=scale, atom_pos=atom_pos, atom_radius=radius)
@@ -342,6 +532,22 @@ def build_mesh_set(pdb_path, args):
         atom_idx = idx[np.arange(len(verts)), (dist - radius[idx]).argmin(axis=1)]
         store(kind, verts, np.asarray(faces), verts, atom_idx)
 
+    if PATCH_KIND in wanted:
+        graph, n_components = largest_patch_component(
+            extract_patch_graph(atom_pos, atom_radius, alpha=args.alpha_value, probe_radius=PATCH_PROBE_RADIUS)
+        )
+        # Each patch sits at its atom centre, like an alpha vertex; own_patch picks among an atom's patches.
+        meshes[PATCH_KIND] = dict(
+            verts=graph.patch_sphere_center,
+            atom_idx=graph.patch_atom_index,
+            remap=0.0,
+            n_components=n_components,
+            raw_area=float(graph.patch_area.sum()),
+            wire_edges=None,
+            wire_widths=None,
+            patch_graph=graph,
+        )
+
     if "msms_full" in meshes:
         full = meshes["msms_full"]
         full["rep"] = atom_representatives(np.asarray(full["verts"]), full["atom_idx"], atom_pos)
@@ -355,7 +561,15 @@ def spectra_for(mesh, k_max):
     k = min(k_max, (n_verts - 1) // 3)
     if k < 1:
         raise RuntimeError(f"mesh too small: {n_verts} verts")
+    if "patch_graph" in mesh:
+        operators = build_patch_operators(mesh["patch_graph"], k_eig=k)
+        return dict(evals=operators.eigenvalues, evecs=operators.eigenvectors, mass=operators.mass_vector)
     L, mass = build_laplacian(mesh["verts"], mesh["faces"])
+    if mesh.get("wire_edges") is not None:
+        L_wire, mass_wire = wire_laplacian_block(
+            np.asarray(mesh["verts"], dtype=np.float64), mesh["wire_edges"], mesh["wire_widths"]
+        )
+        L, mass = (L + L_wire).tocsc(), mass + mass_wire
     evals, evecs, mass = eigendecomposition(L, mass, k)
     return dict(evals=evals, evecs=evecs, mass=mass)
 
@@ -420,7 +634,7 @@ def per_source_spearman(H_a, H_b, mask):
                      for i in [np.flatnonzero(mask[:, j])] if len(i) >= MIN_SOURCE_TARGETS])
 
 
-def analyse_pair(name_a, name_b, meshes, specs, atoms, times, geo, support="patch"):
+def analyse_pair(name_a, name_b, meshes, specs, atoms, times, geo, support="patch", near=None):
     spec_a, spec_b = specs[name_a], specs[name_b]
 
     if support == "patch":
@@ -435,6 +649,8 @@ def analyse_pair(name_a, name_b, meshes, specs, atoms, times, geo, support="patc
     atoms = atoms[alive]
     if geo is not None:
         geo = geo[np.ix_(alive, alive)]
+    if near is not None:
+        near = near[alive]
     if len(atoms) < 16:
         raise RuntimeError(f"only {len(atoms)} shared atoms")
 
@@ -464,6 +680,11 @@ def analyse_pair(name_a, name_b, meshes, specs, atoms, times, geo, support="patc
             row[f"npairs_g{label}"] = int(windows[label].sum())
             if label == SOURCE_WINDOW:
                 source_window = (geo >= lo) & (geo < hi)
+    sides = {}
+    if near is not None:
+        row["n_samples_near"] = int(near.sum())
+        near_pair = (near[:, None] | near[None, :])[off]
+        sides = {"near": near_pair, "far": ~near_pair}
 
     for t in times:
         tag = f"t{t:g}"
@@ -497,6 +718,13 @@ def analyse_pair(name_a, name_b, meshes, specs, atoms, times, geo, support="patc
             row[f"heat_pair_relfrob_{tag}_g{label}"] = (
                 rel_frobenius(pairs_a[mask], pairs_b[mask]) if enough else float("nan")
             )
+            for side, sel in sides.items():
+                both = mask & sel
+                row[f"npairs_{tag}_g{label}_{side}"] = int(both.sum())
+                row[f"heat_pearson_{tag}_g{label}_{side}"] = (
+                    float(np.corrcoef(pairs_a[both], pairs_b[both])[0, 1])
+                    if both.sum() >= MIN_WINDOW_PAIRS else float("nan")
+                )
         if source_window is not None:
             rhos = per_source_spearman(H_a, H_b, source_window)
             empty = len(rhos) == 0
@@ -511,6 +739,13 @@ def analyse_pair(name_a, name_b, meshes, specs, atoms, times, geo, support="patc
         row[f"hks_relerr_{tag}"] = rel_frobenius(hks_a[i], hks_b[i])
         row[f"hks_corr_{tag}"] = float(row_correlations(hks_a[i][None, :], hks_b[i][None, :])[0])
         row[f"hks_spearman_{tag}"] = float(spearmanr(hks_a[i], hks_b[i]).statistic)
+    if near is not None:
+        for side, sel in (("near", near), ("far", ~near)):
+            enough = sel.sum() >= MIN_NEAR_SAMPLES
+            for i, t in enumerate(times):
+                row[f"hks_corr_t{t:g}_{side}"] = (
+                    float(row_correlations(hks_a[i][None, sel], hks_b[i][None, sel])[0]) if enough else float("nan")
+                )
 
     curves = {"atoms": atoms, "hks_a": hks_a, "hks_b": hks_b}
     return row, curves
@@ -574,6 +809,15 @@ def process_one(task):
             ix = np.array([slot[int(a)] for a in picked], dtype=np.int64)
             geo[pair] = G[np.ix_(ix, ix)]
 
+    near = None
+    if support == "sampled" and "alpha_wire" in meshes:
+        wire = meshes["alpha_wire"]
+        ends = np.asarray(wire["verts"], dtype=float)[np.unique(wire["wire_edges"])]
+        samples = np.asarray(meshes["msms_full"]["verts"], dtype=float)[meshes["msms_full"]["sample_vertex"]]
+        near = np.zeros(len(samples), dtype=bool)
+        if len(ends):
+            near = cKDTree(ends).query(samples)[0] <= NEAR_WIRE_RADIUS
+
     for pair in args.pairs:
         name_a, name_b = pair.split(":")
         base = {
@@ -588,6 +832,8 @@ def process_one(task):
             "remap_dist_b": meshes[name_b]["remap"],
             "n_components_a": meshes[name_a]["n_components"],
             "n_components_b": meshes[name_b]["n_components"],
+            "n_wires_a": len(meshes[name_a]["wire_edges"]) if meshes[name_a]["wire_edges"] is not None else 0,
+            "n_wires_b": len(meshes[name_b]["wire_edges"]) if meshes[name_b]["wire_edges"] is not None else 0,
         }
         if support == "sampled":
             base.update(meshes["msms_full"]["sample_stats"])
@@ -607,6 +853,7 @@ def process_one(task):
                 args.times,
                 geo.get(pair),
                 support,
+                None if near is None else near[picked],
             )
         except Exception as exc:
             base["status"] = f"pair_failed: {type(exc).__name__}: {exc}"
@@ -662,6 +909,13 @@ def main():
                         help="added to every atom radius before MSMS; 1.4 with a tiny probe approximates the SAS")
     parser.add_argument("--msms-probe", type=float, default=None,
                         help="MSMS probe radius (MSMS default 1.5)")
+    parser.add_argument("--msms-all-components", action="store_true",
+                        help="surface every MSMS component rather than only the first; the largest piece is analysed")
+    parser.add_argument("--reference-engine", choices=["msms", "edtsurf"], default="msms",
+                        help="surface behind msms_full and msms_dec: MSMS, or EDTSurf's solvent-accessible surface "
+                             "(-s 2, probe 1.4, outer surface only), each vertex assigned to its nearest inflated sphere")
+    parser.add_argument("--reference-grid-scale", type=float, default=2.0,
+                        help="grid points per angstrom of the EDTSurf reference")
     parser.add_argument("--grid-scale", type=float, default=0.5,
                         help="grid points per angstrom of the nanoshaper and edtsurf meshes named without @scale")
     parser.add_argument("--area-scale", default="",

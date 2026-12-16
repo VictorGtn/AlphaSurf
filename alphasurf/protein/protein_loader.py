@@ -819,11 +819,13 @@ class ProteinLoader:
         # Keep only the wires joining two triangle components, tested on the
         # whole surface before patch extraction ("surface") or on the extracted
         # patch ("patch"); None keeps every wire.
-        wire_necks = getattr(cfg, "wire_necks", None)
+        wire_necks = getattr(cfg, "wire_necks", "surface")
         if wire_necks not in (None, "surface", "patch"):
             raise ValueError(
                 f"wire_necks must be None, 'surface' or 'patch', got {wire_necks!r}"
             )
+        wire_mode = getattr(cfg, "wire_mode", "triangles")
+        wire_triangle_height = getattr(cfg, "wire_triangle_height", "rho")
 
         try:
             if surface_method == "patch_graph":
@@ -972,6 +974,8 @@ class ProteinLoader:
                     tufting=tufting,
                     wire_edges=wire_edges,
                     wire_widths=wire_widths,
+                    wire_mode=wire_mode,
+                    wire_triangle_height=wire_triangle_height,
                     skip_operators=skip_operators,
                     mesh_edges=mesh_edges,
                 )
@@ -1046,6 +1050,8 @@ class ProteinLoader:
                     tufting=tufting,
                     wire_edges=wire_edges,
                     wire_widths=wire_widths,
+                    wire_mode=wire_mode,
+                    wire_triangle_height=wire_triangle_height,
                     skip_operators=skip_operators,
                     mesh_edges=mesh_edges,
                 )

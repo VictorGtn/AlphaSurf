@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from alphasurf.protein.create_operators import wire_laplacian_block
+from alphasurf.protein.create_operators import wire_laplacian_block, wire_triangles
 from alphasurf.protein.create_surface import (
     filter_components_with_wire,
     untuft_with_wire,
@@ -109,3 +109,91 @@ def test_followed_chains_keep_necks_through_lone_vertices_only():
     np.testing.assert_array_equal(
         wire_joins_components(11, faces, wires, follow_chains=False), [False] * 7 + [True]
     )
+
+
+def test_wire_triangles_places_apex_at_rho_height():
+    verts = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [4.0, 0.0, 0.0]],
+        dtype=np.float32,
+    )
+    faces = np.array([[0, 1, 2]], dtype=np.int32)
+    wires = np.array([[1, 3]], dtype=np.int64)
+    rho = 1.25
+    widths = np.array([2.0 * np.pi * rho])
+
+    tri_verts, tri_faces = wire_triangles(verts, faces, wires, wire_widths=widths)
+    assert tri_verts.shape == (5, 3)
+    assert tri_faces.shape == (2, 3)
+    np.testing.assert_array_equal(tri_faces[1], [1, 3, 4])
+
+    midpoint = 0.5 * (verts[1] + verts[3])
+    offset = tri_verts[4] - midpoint
+    assert np.dot(offset, verts[3] - verts[1]) == pytest.approx(0.0, abs=1e-6)
+    assert np.linalg.norm(offset) == pytest.approx(rho, rel=1e-6)
+
+
+def test_wire_triangles_supports_2w_float_and_drops_zero_length():
+    verts = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [3.0, 0.0, 0.0]], dtype=np.float64)
+    faces = np.empty((0, 3), dtype=np.int32)
+    wires = np.array([[0, 1], [1, 2]], dtype=np.int64)
+    widths = np.array([5.0, 2.0])
+
+    v_2w, f_2w = wire_triangles(verts, faces, wires, wire_widths=widths, height="2w")
+    assert v_2w.shape == (4, 3)
+    assert f_2w.shape == (1, 3)
+    assert np.linalg.norm(v_2w[3] - 0.5 * (verts[1] + verts[2])) == pytest.approx(4.0)
+
+    v_flt, f_flt = wire_triangles(verts, faces, wires, height=0.5)
+    assert v_flt.shape == (4, 3)
+    assert np.linalg.norm(v_flt[3] - 0.5 * (verts[1] + verts[2])) == pytest.approx(0.5)
+
+    v_empty, f_empty = wire_triangles(verts, faces, np.empty((0, 2), dtype=np.int64), widths[:0])
+    assert v_empty.shape == verts.shape
+    assert f_empty.shape == faces.shape
+
+
+def test_surface_from_verts_faces_default_wire_triangles_rho():
+    from alphasurf.protein.surfaces import SurfaceObject
+
+    tet1 = np.array(
+        [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 1.732, 0.0], [1.0, 0.577, 1.633]],
+        dtype=np.float32,
+    )
+    tet2 = tet1 + np.array([6.0, 0.0, 0.0], dtype=np.float32)
+    verts = np.vstack([tet1, tet2])
+    faces = np.array(
+        [
+            [0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3],
+            [4, 6, 5], [4, 5, 7], [5, 6, 7], [6, 4, 7],
+        ],
+        dtype=np.int32,
+    )
+    wires = np.array([[1, 4]], dtype=np.int64)
+    widths = np.array([2.0 * np.pi * 1.1])
+
+    surf = SurfaceObject.from_verts_faces(
+        verts=verts,
+        faces=faces,
+        surface_method="alpha_complex_wire",
+        tufting=True,
+        wire_edges=wires,
+        wire_widths=widths,
+    )
+    assert surf.verts.shape == (9, 3)
+    assert surf.faces.shape == (9, 3)
+    assert surf.L.shape == (9, 9)
+    assert surf.mass.shape == (9, 9)
+    assert surf.evecs.shape[0] == 9
+    assert getattr(surf, "wire_mask", None) is None
+    assert not np.isnan(surf.vnormals).any()
+    assert not np.isnan(surf.evecs).any()
+
+    mass_diag = surf.mass.diagonal()
+    gram = surf.evecs.T @ (mass_diag[:, None] * surf.evecs)
+    np.testing.assert_allclose(gram, np.eye(surf.evecs.shape[1]), atol=1e-4)
+
+    surf.add_geom_feats()
+    geom_feats = surf.features.named_features["geom_feats"]
+    assert geom_feats.shape == (9, 22)
+    assert not np.isnan(geom_feats).any()
+

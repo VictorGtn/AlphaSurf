@@ -389,6 +389,67 @@ def compute_operators(
     return frames, massvec, L, evals, evecs, gradX, gradY
 
 
+def wire_triangles(verts, faces, wire_edges, wire_widths=None, height="rho"):
+    """Replace each wire edge (a, b) with an isosceles triangle (a, b, apex).
+
+    The apex sits `height` angstrom over the wire midpoint along a unit vector
+    orthogonal to the wire: neck radius rho = width / (2*pi) for "rho" (default),
+    2 * width for "2w", or a fixed float height. Returns (tri_verts, tri_faces)
+    with N + E_kept vertices and F + E_kept faces.
+    """
+    verts_arr = np.asarray(verts)
+    faces_arr = np.asarray(faces, dtype=np.int32).reshape(-1, 3)
+    if wire_edges is None:
+        return verts_arr, faces_arr
+
+    edges = np.asarray(wire_edges, dtype=np.int64).reshape(-1, 2)
+    if len(edges) == 0:
+        return verts_arr, faces_arr
+
+    a = verts_arr[edges[:, 0]].astype(np.float64)
+    b = verts_arr[edges[:, 1]].astype(np.float64)
+    d = b - a
+    lengths = np.linalg.norm(d, axis=1)
+    keep = lengths > 1e-10
+    if not keep.any():
+        return verts_arr, faces_arr
+
+    edges = edges[keep]
+    a, b, d, lengths = a[keep], b[keep], d[keep], lengths[keep]
+
+    if height == "rho":
+        if wire_widths is None:
+            raise ValueError("wire_widths is required when height='rho'")
+        h = np.asarray(wire_widths, dtype=np.float64)[keep] / (2.0 * np.pi)
+    elif height == "2w":
+        if wire_widths is None:
+            raise ValueError("wire_widths is required when height='2w'")
+        h = 2.0 * np.asarray(wire_widths, dtype=np.float64)[keep]
+    else:
+        h = np.full(len(edges), float(height), dtype=np.float64)
+
+    # Guard against degenerate zero-height wires (e.g. barely tangent spheres).
+    h = np.maximum(h, 1e-4)
+
+    helper = np.where(
+        np.abs(d[:, :1]) < 0.9 * lengths[:, None],
+        [[1.0, 0.0, 0.0]],
+        [[0.0, 1.0, 0.0]],
+    )
+    normal = np.cross(d, helper)
+    normal /= np.linalg.norm(normal, axis=1, keepdims=True)
+
+    apexes = (0.5 * (a + b) + h[:, None] * normal).astype(verts_arr.dtype)
+    n_orig = len(verts_arr)
+    tri_verts = np.vstack([verts_arr, apexes])
+    new_faces = np.stack(
+        [edges[:, 0], edges[:, 1], n_orig + np.arange(len(edges), dtype=np.int64)],
+        axis=1,
+    ).astype(np.int32)
+    tri_faces = np.vstack([faces_arr, new_faces]) if len(faces_arr) > 0 else new_faces
+    return tri_verts, tri_faces
+
+
 def wire_laplacian_block(verts, wire_edges, wire_widths=None, scale_mass=True):
     """Stiffness and lumped mass of the 1-dimensional stratum.
 
