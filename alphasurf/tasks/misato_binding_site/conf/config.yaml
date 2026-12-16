@@ -91,7 +91,6 @@ cfg_surface:
     alpha_value: 0.0
     edtsurf_grid_scale: 0.5
     patch_probe_radius: 1.4
-    patch_min_area: 0.0
     # Cut patches with two or more boundary cycles into pieces (patch_graph).
     patch_split_borders: false
     face_reduction_rate: 1.0

@@ -176,7 +176,6 @@ class MasifLigandDataModule(pl.LightningDataModule):
                 "patch_probe_radius",
                 "patch_graph_min_patches",
                 "patch_graph_dir",
-                "patch_min_area",
                 "patch_split_borders",
                 "k_eig",
             ]:

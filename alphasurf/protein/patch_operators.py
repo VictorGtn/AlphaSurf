@@ -8,7 +8,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Mapping
+from typing import Mapping
 
 import numpy as np
 import scipy.sparse
@@ -16,7 +16,6 @@ import scipy.sparse.linalg
 
 
 Array = np.ndarray
-DistanceFunction = Callable[["SurfacePatchGraph"], Array]
 
 
 @dataclass(frozen=True)
@@ -311,18 +310,7 @@ class SurfacePatchOperators:
     edge_conductance: Array
     grad_x: scipy.sparse.csc_matrix
     grad_y: scipy.sparse.csc_matrix
-    kept_patches: Array
     edge_index: Array
-
-    def apply_laplacian(self, values: Array) -> Array:
-        """Apply ``M^-1 L`` without constructing an inverse mass matrix."""
-        values = np.asarray(values)
-        if values.ndim not in (1, 2) or values.shape[0] != self.mass_vector.shape[0]:
-            raise ValueError("values must have shape [N] or [N, C]")
-        denominator = self.mass_vector
-        if values.ndim == 2:
-            denominator = denominator[:, None]
-        return (self.stiffness @ values) / denominator
 
     def diffusionnet_fields(self) -> dict[str, Array | scipy.sparse.csc_matrix]:
         """Return fields accepted by the existing ``SurfaceObject``."""
@@ -334,28 +322,6 @@ class SurfacePatchOperators:
             "gradX": self.grad_x.astype(np.float32),
             "gradY": self.grad_y.astype(np.float32),
         }
-
-    def diffuse(self, values: Array, time: float | Array) -> Array:
-        """Apply truncated spectral heat diffusion to ``[N, C]`` values."""
-        values = np.asarray(values, dtype=np.float64)
-        if values.ndim == 1:
-            values = values[:, None]
-            squeeze = True
-        else:
-            squeeze = False
-        if values.ndim != 2 or values.shape[0] != self.mass_vector.shape[0]:
-            raise ValueError("values must have shape [N] or [N, C]")
-
-        times = np.asarray(time, dtype=np.float64)
-        if np.any(~np.isfinite(times)) or np.any(times < 0):
-            raise ValueError("diffusion time must be finite and non-negative")
-        if times.ndim > 1 or (times.ndim == 1 and times.shape[0] != values.shape[1]):
-            raise ValueError("time must be scalar or have shape [C]")
-
-        coefficients = self.eigenvectors.T @ (self.mass_vector[:, None] * values)
-        decay = np.exp(-self.eigenvalues[:, None] * times)
-        result = self.eigenvectors @ (decay * coefficients)
-        return result[:, 0] if squeeze else result
 
 
 def center_distance(graph: SurfacePatchGraph) -> Array:
@@ -535,74 +501,20 @@ def extract_patch_graph(
     return SurfacePatchGraph.from_mapping(geometry)
 
 
-def sliver_mask(graph: SurfacePatchGraph, min_area: float) -> Array:
-    """Patches below ``min_area`` that are connected to at least one larger patch."""
-    small = graph.patch_area < min_area
-    source, target = graph.edge_index
-    inner = small[source] & small[target]
-    n = graph.num_patches
-    adjacency = scipy.sparse.coo_matrix(
-        (np.ones(np.count_nonzero(inner)), (source[inner], target[inner])), shape=(n, n)
-    )
-    _, labels = scipy.sparse.csgraph.connected_components(adjacency, directed=False)
-    crossing = small[source] != small[target]
-    small_end = np.where(small[source], source, target)[crossing]
-    anchored = np.zeros(labels.max() + 1, dtype=bool)
-    anchored[labels[small_end]] = True
-    return small & anchored[labels]
-
-
-def kron_reduce(
-    stiffness: scipy.sparse.spmatrix, mass_vector: Array, eliminate: Array
-) -> tuple[scipy.sparse.csc_matrix, Array]:
-    """Eliminate nodes from ``L`` by Schur complement and lump their mass.
-
-    A node of vanishing mass equilibrates instantly with its neighbors, so its
-    value is the harmonic extension ``u_s = P u_k`` with ``P = -L_ss^-1 L_sk``.
-    The reduced stiffness is ``L_kk + L_ks P``, still a graph Laplacian, and the
-    rows of ``P`` (which sum to one) spread each eliminated mass over the kept
-    nodes, so the total area is conserved.
-    """
-    keep = ~eliminate
-    stiffness = scipy.sparse.csr_matrix(stiffness)
-    l_kk = stiffness[keep][:, keep]
-    l_ks = stiffness[keep][:, eliminate]
-    l_ss = stiffness[eliminate][:, eliminate]
-    prolongation = -scipy.sparse.csr_matrix(
-        scipy.sparse.linalg.spsolve(l_ss.tocsc(), l_ks.T.tocsc())
-    )
-    reduced = l_kk + l_ks @ prolongation
-    reduced = 0.5 * (reduced + reduced.T)
-    off_diagonal = (reduced - scipy.sparse.diags(reduced.diagonal())).tocsr()
-    off_diagonal.eliminate_zeros()
-    degree = -np.asarray(off_diagonal.sum(axis=1)).ravel()
-    reduced = (off_diagonal + scipy.sparse.diags(degree)).tocsc()
-    reduced_mass = mass_vector[keep] + prolongation.T @ mass_vector[eliminate]
-    return reduced, reduced_mass
-
-
 def build_patch_operators(
     graph: SurfacePatchGraph,
     *,
-    distance_function: DistanceFunction = center_distance,
     k_eig: int = 128,
-    min_area: float = 0.0,
     numerical_tolerance: float = 1e-8,
 ) -> SurfacePatchOperators:
-    """Construct ``M``, ``L``, ``M^-1/2 L M^-1/2`` and low eigenpairs.
-
-    Patches smaller than ``min_area`` are Kron-reduced out of the operators; the
-    returned ``kept_patches`` indexes the surviving patches of ``graph``.
-    """
+    """Construct ``M``, ``L``, ``M^-1/2 L M^-1/2``, tangent gradients, and low eigenpairs."""
     n = graph.num_patches
     if n == 0:
         raise ValueError("cannot construct operators for an empty patch graph")
     if k_eig < 1:
         raise ValueError("k_eig must be positive")
 
-    distance = np.asarray(distance_function(graph), dtype=np.float64)
-    if distance.shape != (graph.num_edges,):
-        raise ValueError("distance_function must return shape [E]")
+    distance = np.asarray(center_distance(graph), dtype=np.float64)
     if np.any(~np.isfinite(distance)) or np.any(distance <= 0):
         raise ValueError(
             "all patch distances must be finite and strictly positive; "
@@ -627,26 +539,7 @@ def build_patch_operators(
     stiffness.sum_duplicates()
 
     mass_vector = graph.patch_area.copy()
-    kept = np.arange(n)
-    edge_index = graph.edge_index
-    eliminate = sliver_mask(graph, min_area)
-    if np.any(eliminate):
-        stiffness, mass_vector = kron_reduce(stiffness, mass_vector, eliminate)
-        kept = np.flatnonzero(~eliminate)
-        n = kept.size
-        upper = scipy.sparse.triu(stiffness, k=1).tocoo()
-        edge_index = np.vstack((upper.row, upper.col)).astype(np.int64)
-        conductance = -upper.data
-        distance = np.linalg.norm(
-            graph.patch_center[kept[edge_index[0]]] - graph.patch_center[kept[edge_index[1]]],
-            axis=1,
-        )
-    grad_x, grad_y = _fit_tangent_gradients(
-        graph.patch_center[kept],
-        graph.patch_normal[kept],
-        graph.patch_normal_valid[kept],
-        edge_index,
-    )
+    grad_x, grad_y = build_patch_gradients(graph)
 
     eps = 1e-8
     mass_vector += eps * np.mean(mass_vector)
@@ -691,7 +584,7 @@ def build_patch_operators(
         )
     eigenvalues = np.maximum(eigenvalues, 0.0)
 
-    operators = SurfacePatchOperators(
+    return SurfacePatchOperators(
         mass_vector=mass_vector,
         mass=mass,
         stiffness=stiffness,
@@ -702,47 +595,5 @@ def build_patch_operators(
         edge_conductance=conductance,
         grad_x=grad_x,
         grad_y=grad_y,
-        kept_patches=kept,
-        edge_index=edge_index,
+        edge_index=graph.edge_index,
     )
-    validate_patch_operators(operators, tolerance=numerical_tolerance)
-    return operators
-
-
-def validate_patch_operators(
-    operators: SurfacePatchOperators, *, tolerance: float = 1e-8
-) -> None:
-    """Validate symmetry, nullspace, PSD, and mass orthonormality."""
-    stiffness = operators.stiffness
-    symmetric_stiffness = operators.symmetric_stiffness
-    n = stiffness.shape[0]
-    ones = np.ones(n, dtype=np.float64)
-
-    stiffness_asymmetry = stiffness - stiffness.T
-    if stiffness_asymmetry.nnz and np.max(np.abs(stiffness_asymmetry.data)) > tolerance:
-        raise ValueError("stiffness matrix is not symmetric")
-    symmetric_asymmetry = symmetric_stiffness - symmetric_stiffness.T
-    if symmetric_asymmetry.nnz and np.max(np.abs(symmetric_asymmetry.data)) > tolerance:
-        raise ValueError("symmetric stiffness matrix is not symmetric")
-    if not np.allclose(stiffness @ ones, 0.0, atol=tolerance, rtol=0.0):
-        raise ValueError("stiffness matrix does not annihilate constants")
-    if np.min(operators.eigenvalues) < -tolerance:
-        raise ValueError("negative eigenvalue outside numerical tolerance")
-    for name, gradient in (
-        ("grad_x", operators.grad_x),
-        ("grad_y", operators.grad_y),
-    ):
-        if gradient.shape != (n, n):
-            raise ValueError(f"{name} must have shape [N, N]")
-        if np.any(~np.isfinite(gradient.data)):
-            raise ValueError(f"{name} contains non-finite values")
-        if not np.allclose(gradient @ ones, 0.0, atol=tolerance, rtol=0.0):
-            raise ValueError(f"{name} does not annihilate constants")
-
-    gram = operators.eigenvectors.T @ (
-        operators.mass_vector[:, None] * operators.eigenvectors
-    )
-    if not np.allclose(
-        gram, np.eye(gram.shape[0]), atol=10 * tolerance, rtol=10 * tolerance
-    ):
-        raise ValueError("eigenvectors are not mass-orthonormal")

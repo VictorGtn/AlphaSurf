@@ -247,7 +247,6 @@ class MisatoBindingSiteDataset(Dataset):
             surface = SurfaceObject.from_patch_graph(
                 patch_graph,
                 k_eig=int(getattr(cfg, "k_eig", 128)),
-                min_area=float(getattr(cfg, "patch_min_area", 0.0)),
                 mesh_edges=bool(getattr(cfg, "mesh_edges", False)),
             )
             if not getattr(cfg, "use_normal_feats", True):

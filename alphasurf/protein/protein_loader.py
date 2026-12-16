@@ -1114,7 +1114,6 @@ class ProteinLoader:
         atom_radius = parsed_arrays[7]
         probe_radius = getattr(cfg, "patch_probe_radius", 1.4)
         k_eig = getattr(cfg, "k_eig", 128)
-        min_area = getattr(cfg, "patch_min_area", 0.0)
         split_borders = getattr(cfg, "patch_split_borders", False)
 
         patch_graph_dir = getattr(cfg, "patch_graph_dir", None)
@@ -1165,20 +1164,18 @@ class ProteinLoader:
             max_radius = self.patch_extractor.max_radius
             if max_radius is None:
                 max_radius = float(distances.max())
-            # Only patches that survive sliver elimination count towards the minimum.
-            large = patch_graph.patch_area >= min_area
             selected_mask = None
             while radius <= max_radius:
                 candidate_mask = distances <= radius
-                if np.count_nonzero(candidate_mask & large) >= min_patches:
+                if np.count_nonzero(candidate_mask) >= min_patches:
                     selected_mask = self._largest_patch_graph_component(
                         patch_graph, candidate_mask
                     )
-                    if np.count_nonzero(selected_mask & large) >= min_patches:
+                    if np.count_nonzero(selected_mask) >= min_patches:
                         break
                 radius += 2.0
 
-            if selected_mask is None or np.count_nonzero(selected_mask & large) < min_patches:
+            if selected_mask is None or np.count_nonzero(selected_mask) < min_patches:
                 logger.warning(
                     "Patch-graph extraction failed for %s: fewer than %d patches "
                     "within %.1f A",
@@ -1192,7 +1189,6 @@ class ProteinLoader:
         surface = SurfaceObject.from_patch_graph(
             patch_graph,
             k_eig=k_eig,
-            min_area=min_area,
             use_shape_feats=getattr(cfg, "patch_use_shape_feats", True),
             mesh_edges=getattr(cfg, "mesh_edges", False),
         )

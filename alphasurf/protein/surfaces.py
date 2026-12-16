@@ -14,7 +14,7 @@ if __name__ == "__main__":
 
 import alphasurf.utils.torch_utils as diff_utils
 from alphasurf.protein.features import Features, FeaturesHolder
-from alphasurf.protein.patch_operators import build_patch_operators, induced_patch_subgraph
+from alphasurf.protein.patch_operators import build_patch_operators
 from alphasurf.utils.python_utils import makedirs_path
 
 
@@ -442,20 +442,18 @@ class SurfaceObject(Data, FeaturesHolder):
         cls,
         patch_graph,
         k_eig=128,
-        min_area=0.0,
         use_shape_feats=True,
         mesh_edges=False,
     ):
         """Surface with one node per spherical patch of ``patch_graph``.
 
-        Patches smaller than ``min_area`` are Kron-reduced out of the operators and
-        dropped. The geometry features are stored as ``geom_feats`` and each node's
-        parent atom in ``vert_atom_ids``; features are left unexpanded. Set
+        The geometry features are stored as ``geom_feats`` and each node's parent
+        atom in ``vert_atom_ids``; features are left unexpanded. Set
         ``use_shape_feats=False`` to omit the four per-patch shape descriptors
         and keep only HKS and normals. ``mesh_edges`` stores the patch adjacency,
         both directions, as ``edge_index`` for `SurfaceGVPBlock`.
         """
-        operators = build_patch_operators(patch_graph, k_eig=k_eig, min_area=min_area)
+        operators = build_patch_operators(patch_graph, k_eig=k_eig)
         fields = operators.diffusionnet_fields()
         n_patches = patch_graph.num_patches
 
@@ -506,15 +504,6 @@ class SurfaceObject(Data, FeaturesHolder):
             patch_features = np.column_stack(
                 (log_area, exposed_fraction, log_boundary_area_ratio, junction_angle)
             )
-        kept = operators.kept_patches
-        if kept.size < n_patches:
-            # Features describe each patch's own extent and arcs, so they are
-            # measured on the full graph before the eliminated slivers are dropped.
-            kept_mask = np.zeros(n_patches, dtype=bool)
-            kept_mask[kept] = True
-            patch_graph = induced_patch_subgraph(patch_graph, kept_mask)
-            if patch_features is not None:
-                patch_features = patch_features[kept]
         normals = patch_graph.patch_normal
 
         # compute_HKS skips one constant mode; drop the others of a disconnected graph.

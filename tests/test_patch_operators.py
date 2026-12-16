@@ -36,46 +36,6 @@ def chain_graph() -> SurfacePatchGraph:
     )
 
 
-def sliver_chain_graph(patch_area) -> SurfacePatchGraph:
-    graph = chain_graph()
-    return SurfacePatchGraph(
-        patch_area=np.asarray(patch_area),
-        patch_center=graph.patch_center,
-        patch_sphere_center=graph.patch_sphere_center,
-        patch_area_centroid=graph.patch_area_centroid,
-        patch_normal=graph.patch_normal,
-        patch_normal_valid=graph.patch_normal_valid,
-        patch_radius=graph.patch_radius,
-        patch_atom_index=graph.patch_atom_index,
-        edge_index=graph.edge_index,
-        shared_arc_length=graph.shared_arc_length,
-        integrated_conormal=graph.integrated_conormal,
-        arc_count=graph.arc_count,
-    )
-
-
-def test_sliver_is_kron_reduced_into_series_conductance():
-    graph = sliver_chain_graph([1.0, 1e-3, 3.0])
-    operators = build_patch_operators(graph, k_eig=2, min_area=0.5)
-
-    np.testing.assert_array_equal(operators.kept_patches, [0, 2])
-    np.testing.assert_array_equal(operators.edge_index, [[0], [1]])
-    np.testing.assert_allclose(operators.edge_conductance, [1.0])
-    np.testing.assert_allclose(operators.patch_distance, [3.0])
-    np.testing.assert_allclose(operators.stiffness.toarray(), [[1.0, -1.0], [-1.0, 1.0]])
-    np.testing.assert_allclose(operators.mass_vector, [1.0005, 3.0005])
-    np.testing.assert_allclose(operators.mass_vector.sum(), graph.patch_area.sum())
-    assert operators.grad_x.shape == (2, 2)
-
-
-def test_slivers_without_a_larger_neighbor_are_kept():
-    graph = sliver_chain_graph([1e-3, 1e-3, 1e-3])
-    operators = build_patch_operators(graph, k_eig=3, min_area=0.5)
-
-    np.testing.assert_array_equal(operators.kept_patches, [0, 1, 2])
-    np.testing.assert_allclose(operators.mass_vector, graph.patch_area)
-
-
 def test_mass_stiffness_and_conductance():
     graph = chain_graph()
     operators = build_patch_operators(graph, k_eig=3)
@@ -88,11 +48,14 @@ def test_mass_stiffness_and_conductance():
     )
     np.testing.assert_allclose(operators.mass.diagonal(), graph.patch_area)
     np.testing.assert_allclose(operators.stiffness @ np.ones(3), 0.0, atol=1e-12)
-    np.testing.assert_allclose(operators.apply_laplacian(np.ones(3)), 0.0)
     np.testing.assert_allclose(
         operators.symmetric_stiffness.toarray(),
         operators.symmetric_stiffness.toarray().T,
     )
+    gram = operators.eigenvectors.T @ (
+        operators.mass_vector[:, None] * operators.eigenvectors
+    )
+    np.testing.assert_allclose(gram, np.eye(3), atol=1e-10)
     assert np.min(operators.eigenvalues) >= 0
 
     fields = operators.diffusionnet_fields()
@@ -133,22 +96,6 @@ def test_patch_gradient_approximates_planar_affine_function():
 
     np.testing.assert_allclose(operators.grad_x @ values, 2.0, rtol=0.0, atol=0.04)
     np.testing.assert_allclose(operators.grad_y @ values, -3.0, rtol=0.0, atol=0.04)
-
-
-def test_diffusion_preserves_constant_and_mass_integral():
-    operators = build_patch_operators(chain_graph(), k_eig=3)
-    constant = np.full((3, 2), 2.5)
-    np.testing.assert_allclose(
-        operators.diffuse(constant, np.array([0.2, 3.0])),
-        constant,
-        atol=1e-10,
-    )
-
-    values = np.array([[1.0], [-2.0], [4.0]])
-    diffused = operators.diffuse(values, 1.7)
-    before = operators.mass_vector @ values[:, 0]
-    after = operators.mass_vector @ diffused[:, 0]
-    np.testing.assert_allclose(after, before, atol=1e-10)
 
 
 def test_multiple_patches_can_share_parent_atom():
